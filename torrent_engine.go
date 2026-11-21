@@ -229,19 +229,33 @@ func (e *TorrentEngine) Load() error {
 	if err := readJSON(e.statePath(), &ts); err != nil {
 		return err
 	}
+	// Stagger restores: hundreds of simultaneous AddTorrentSpec calls hold the
+	// client lock through storage verification and starve snapshot readers.
+	restoreSem := make(chan struct{}, 4)
 	for i := range ts.Torrents {
 		s := ts.Torrents[i]
 		e.mu.Lock()
 		e.states[s.IH] = &s
 		e.order = append(e.order, s.IH)
 		e.mu.Unlock()
-		go e.restoreTorrent(&s)
+		go func() {
+			restoreSem <- struct{}{}
+			defer func() { <-restoreSem }()
+			e.restoreTorrent(&s)
+		}()
+		time.Sleep(25 * time.Millisecond)
 	}
 	return nil
 }
 
 // restoreTorrent re-adds a persisted torrent to the client.
 func (e *TorrentEngine) restoreTorrent(s *torrentStateEntry) {
+	if s.Paused {
+		// Parked entries stay out of the client — hundreds of paused
+		// torrents would flood the client lock on every restart for no
+		// benefit. Resume re-adds them on demand.
+		return
+	}
 	var spec *torrent.TorrentSpec
 	var err error
 	if s.TorrentB64 != "" {
@@ -582,6 +596,8 @@ func (e *TorrentEngine) Resume(ih string) error {
 		}
 		st.Paused = false
 		e.persistSoon()
+		// Ghost entry with no live torrent — re-add so it actually resumes.
+		go e.restoreTorrent(st)
 		return nil
 	}
 	if t != nil && t.Info() != nil {
@@ -622,7 +638,12 @@ func (e *TorrentEngine) Remove(ih string, deleteFiles bool) error {
 	e.mu.Unlock()
 	e.rebuildOrder()
 	if t != nil {
-		t.Drop()
+		// Drop() holds the client lock through a synchronous storage
+		// close that can take minutes on a busy disk — every
+		// client.Torrents() reader (list/stats) stalls behind it.
+		// Drop async: callers and the API stay responsive; the torrent
+		// leaves the live list when its close completes.
+		go t.Drop()
 	}
 	if deleteFiles && dir != "" {
 		_ = os.RemoveAll(dir)

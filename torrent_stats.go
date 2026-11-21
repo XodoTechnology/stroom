@@ -35,30 +35,32 @@ type TorrentJob struct {
 }
 
 func (e *TorrentEngine) List() []TorrentJob {
-	out := []TorrentJob{}
-	for _, t := range e.client.Torrents() {
+	live := e.client.Torrents()
+	out := make([]TorrentJob, 0, len(live)+8)
+	known := make(map[string]bool, len(live))
+	for _, t := range live {
+		known[t.InfoHash().HexString()] = true
 		out = append(out, e.jobFor(t))
 	}
-	// Persisted entries whose client torrent isn't up yet (e.g. still restoring).
+	// Persisted entries with no live client torrent (still restoring, or
+	// parked out of the client).
 	e.mu.Lock()
-	known := map[string]bool{}
-	for _, t := range e.client.Torrents() {
-		known[t.InfoHash().HexString()] = true
-	}
-	pending := []TorrentJob{}
 	for _, ih := range e.order {
 		if known[ih] {
 			continue
 		}
 		if st := e.states[ih]; st != nil {
-			pending = append(pending, TorrentJob{
+			status := "metadata"
+			if st.Paused {
+				status = "paused"
+			}
+			out = append(out, TorrentJob{
 				ID: ih, Kind: "torrent", Name: st.Name, Hash: ih,
-				Status: "metadata", Dir: st.Dir, AddedAt: st.AddedAt,
+				Status: status, Dir: st.Dir, AddedAt: st.AddedAt,
 			})
 		}
 	}
 	e.mu.Unlock()
-	out = append(out, pending...)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].AddedAt.Before(out[j].AddedAt) })
 	return out
 }
