@@ -59,6 +59,16 @@ type Config struct {
 	// minimum sample applies so early flukes don't kill recoverable posts.
 	// 0 disables.
 	NZBMissingAbortPct float64 `json:"nzbMissingAbortPct"`
+	// PAR2 verify/repair limits — par2 on multi-GB jobs costs hours of
+	// disk I/O (verify reads every byte; repairs are worse). Per-segment
+	// yEnc CRC already validates downloaded data, so large jobs skip par2
+	// entirely: fully-downloaded jobs resolve done, jobs with missing
+	// data fail fast so the caller can pick another release.
+	// Par2MaxJobMB caps the job size eligible for par2 (0 = use default).
+	// Par2MaxMissingMB caps missing bytes eligible for repair (0 = default).
+	// Negative value on either disables that limit.
+	Par2MaxJobMB     int64 `json:"par2MaxJobMB,omitempty"`
+	Par2MaxMissingMB int64 `json:"par2MaxMissingMB,omitempty"`
 	// SeedRatioLimit pauses seeding torrents at this share ratio (0 = seed forever).
 	SeedRatioLimit float64 `json:"seedRatio,omitempty"`
 	// SeedTimeMin pauses seeding after this many minutes (0 = no limit).
@@ -88,6 +98,8 @@ func DefaultConfig() Config {
 		EnablePEX:          true,
 		NZBMaxConnections:  12,
 		NZBMissingAbortPct: 0.20,
+		Par2MaxJobMB:       4096,
+		Par2MaxMissingMB:   512,
 	}
 }
 

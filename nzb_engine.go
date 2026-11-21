@@ -115,6 +115,7 @@ type NZBEngine struct {
 	persistMu sync.Mutex
 	persistT  *time.Timer
 	runtimes  map[string]*nzbRuntime
+	repairSem chan struct{} // serializes par2 verify/repair — it's heavy disk I/O
 	nzbDir    string // <downloadDir>/nzb
 }
 
@@ -136,6 +137,7 @@ func NewNZBEngine(app *App) (*NZBEngine, error) {
 		jobs:     make(map[string]*NZBJob),
 		pools:    make(map[string]*nntpPool),
 		runtimes: make(map[string]*nzbRuntime),
+		repairSem: make(chan struct{}, 1),
 		nzbDir:   filepath.Join(app.Config.DownloadDir, "nzb"),
 	}
 	if err := ensureDir(e.nzbDir); err != nil {

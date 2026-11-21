@@ -527,6 +527,53 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 
 // repairWithPar runs par2 verify/repair in the job dir, then resolves the job.
 func (e *NZBEngine) repairWithPar(j *NZBJob) {
+	// par2 costs scale with job size (verify reads every byte) and repair
+	// volume — hours on multi-GB packs. Per-segment yEnc CRC already
+	// validated the downloaded data, so over-limit jobs skip par2:
+	// complete jobs resolve done, gapped jobs fail fast for a re-search.
+	cfg := e.app.configSnapshot()
+	maxJob, maxMissing := cfg.Par2MaxJobMB<<20, cfg.Par2MaxMissingMB<<20
+	if maxJob == 0 {
+		maxJob = 4096 << 20
+	}
+	if maxMissing == 0 {
+		maxMissing = 512 << 20
+	}
+	j.mu.Lock()
+	missing := j.TotalBytes - j.DoneBytes
+	oversize := (maxJob > 0 && j.TotalBytes > maxJob) ||
+		(maxMissing > 0 && missing > maxMissing)
+	if oversize {
+		unpack := false
+		if missing > 0 {
+			j.Status = "error"
+			j.Error = "repair needed but job exceeds par2 limits — failed for re-search"
+		} else {
+			for i := range j.Files {
+				j.Files[i].Complete = true
+				_ = os.RemoveAll(e.partsDir(j, i))
+			}
+			j.Status = "done"
+			j.FinishedAt = time.Now()
+			j.Error = ""
+			unpack = true
+		}
+		j.mu.Unlock()
+		if unpack {
+			if msg := unpackIfNeeded(j.Dir); msg != "" {
+				j.mu.Lock()
+				j.Error = msg
+				j.mu.Unlock()
+			}
+		}
+		e.persistSoon()
+		return
+	}
+	j.mu.Unlock()
+	// One repair at a time — concurrent assembleGapped/par2 on the same
+	// spindle multiplies seek time and stalls the whole downloader.
+	e.repairSem <- struct{}{}
+	defer func() { <-e.repairSem }()
 	// Materialize incomplete files with zero-filled gaps so par2 treats them
 	// as damaged (repairable) rather than fully missing (not repairable
 	// unless recovery data covers the whole file).
