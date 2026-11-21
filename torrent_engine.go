@@ -279,7 +279,12 @@ func (e *TorrentEngine) restoreTorrent(s *torrentStateEntry) {
 	}
 	t, _, aerr := e.client.AddTorrentSpec(spec)
 	if aerr != nil {
+		slog.Warn("torrent restore failed", "ih", s.IH, "err", aerr)
 		return
+	}
+	if s.Paused {
+		t.DisallowDataDownload()
+		t.DisallowDataUpload()
 	}
 	e.onTorrentReady(t, s)
 }
@@ -505,19 +510,63 @@ func (e *TorrentEngine) find(ih string) (*torrent.Torrent, *torrentStateEntry, e
 		e.mu.Unlock()
 		return t, st, nil
 	}
+	// The client's short-hash map can miss entries whose canonical hash
+	// differs from the persisted one (v2/hybrid, or a magnet whose hash
+	// flipped after metadata) — fall back to a scan so actions still work
+	// on every listed torrent.
+	for _, t := range e.client.Torrents() {
+		if t.InfoHash().HexString() != ih {
+			continue
+		}
+		e.mu.Lock()
+		st := e.states[ih]
+		if st == nil {
+			// Bookkeeping lost under a different hash — recreate so
+			// pause/limits/persistence track this torrent again.
+			st = &torrentStateEntry{
+				IH: ih, Dir: e.dirs[ih], AddedAt: time.Now(),
+				FilePrio: map[string]int{},
+			}
+			e.states[ih] = st
+			have := false
+			for _, o := range e.order {
+				if o == ih {
+					have = true
+					break
+				}
+			}
+			if !have {
+				e.order = append(e.order, ih)
+			}
+		}
+		e.mu.Unlock()
+		return t, st, nil
+	}
 	return nil, nil, errNotFound
 }
 
 func (e *TorrentEngine) Pause(ih string) error {
 	t, st, err := e.find(ih)
 	if err != nil {
-		return err
+		// No live torrent — flag the persisted state so the pause sticks
+		// across restore and the queue manager can park it.
+		e.mu.Lock()
+		st = e.states[ih]
+		e.mu.Unlock()
+		if st == nil {
+			return err
+		}
+		st.Paused = true
+		e.persistSoon()
+		return nil
 	}
 	if st != nil {
 		st.Paused = true
 	}
-	t.DisallowDataDownload()
-	t.DisallowDataUpload()
+	if t != nil {
+		t.DisallowDataDownload()
+		t.DisallowDataUpload()
+	}
 	e.persistSoon()
 	return nil
 }
@@ -525,9 +574,17 @@ func (e *TorrentEngine) Pause(ih string) error {
 func (e *TorrentEngine) Resume(ih string) error {
 	t, st, err := e.find(ih)
 	if err != nil {
-		return err
+		e.mu.Lock()
+		st = e.states[ih]
+		e.mu.Unlock()
+		if st == nil {
+			return err
+		}
+		st.Paused = false
+		e.persistSoon()
+		return nil
 	}
-	if t.Info() != nil {
+	if t != nil && t.Info() != nil {
 		for _, f := range t.Files() {
 			if st != nil && st.FilePrio != nil {
 				if v, ok := st.FilePrio[f.Path()]; ok {
@@ -546,14 +603,16 @@ func (e *TorrentEngine) Resume(ih string) error {
 	e.mu.Lock()
 	delete(e.limited, ih)
 	e.mu.Unlock()
-	t.AllowDataDownload()
-	t.AllowDataUpload()
+	if t != nil {
+		t.AllowDataDownload()
+		t.AllowDataUpload()
+	}
 	e.persistSoon()
 	return nil
 }
 
 func (e *TorrentEngine) Remove(ih string, deleteFiles bool) error {
-	t, _, err := e.find(ih)
+	t, _, _ := e.find(ih)
 	e.mu.Lock()
 	dir := e.dirs[ih]
 	delete(e.states, ih)
@@ -562,7 +621,7 @@ func (e *TorrentEngine) Remove(ih string, deleteFiles bool) error {
 	delete(e.lastRates, ih)
 	e.mu.Unlock()
 	e.rebuildOrder()
-	if err == nil {
+	if t != nil {
 		t.Drop()
 	}
 	if deleteFiles && dir != "" {
