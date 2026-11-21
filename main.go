@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
 )
 
 var version = "0.1.0"
@@ -28,6 +29,11 @@ flags for serve:
 }
 
 func main() {
+	// Safety valve: every goroutine blocked in a disk syscall pins an OS
+	// thread, so a saturated disk can spiral the process into thousands of
+	// D-state threads and take the host with it. Crash instead — the
+	// service manager restarts into a bounded state.
+	debug.SetMaxThreads(3000)
 	attachParentConsole() // windows: restore stdio when run from a terminal
 	args := os.Args[1:]
 	cmd := "serve"

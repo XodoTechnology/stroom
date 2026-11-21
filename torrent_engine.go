@@ -144,11 +144,14 @@ func NewTorrentEngine(app *App) (*TorrentEngine, error) {
 	cfg.DisablePEX = !app.Config.EnablePEX
 	cfg.NoDefaultPortForwarding = !app.Config.EnableUPnP
 	cfg.HTTPUserAgent = "Stroom/" + app.version
-	cfg.EstablishedConnsPerTorrent = 60
-	cfg.HalfOpenConnsPerTorrent = 40
-	cfg.TotalHalfOpenConns = 100
-	cfg.TorrentPeersLowWater = 30
-	cfg.TorrentPeersHighWater = 200
+	// Conn limits sized for rotational storage: each peer conn doing piece
+	// I/O pins an OS thread while blocked — generous defaults let the
+	// thread count spiral into the thousands once the disk saturates.
+	cfg.EstablishedConnsPerTorrent = 20
+	cfg.HalfOpenConnsPerTorrent = 10
+	cfg.TotalHalfOpenConns = 60
+	cfg.TorrentPeersLowWater = 15
+	cfg.TorrentPeersHighWater = 60
 	cfg.Seed = true // keep completed torrents seeding + accepting peers
 	if os.Getenv("STROOM_DISABLE_UTP") != "" {
 		cfg.DisableUTP = true
