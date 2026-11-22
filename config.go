@@ -55,6 +55,11 @@ type Config struct {
 	UploadLimit   int64 `json:"uploadLimit"`
 	// Default NZB worker connections per server.
 	NZBMaxConnections int `json:"nzbMaxConnections"`
+	// NZBMaxActive caps how many NZB jobs download concurrently — extra
+	// jobs stay queued and promote as slots free. Each active job spawns
+	// up to NZBMaxConnections workers, so unbounded job counts explode
+	// the thread count on slow disks. 0 = default (6), negative = unlimited.
+	NZBMaxActive int `json:"nzbMaxActive,omitempty"`
 	// Abort an NZB job early when this fraction of attempted segments is
 	// missing on every provider (SABnzbd-style dead-post cutoff). A small
 	// minimum sample applies so early flukes don't kill recoverable posts.

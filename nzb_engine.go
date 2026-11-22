@@ -332,7 +332,7 @@ func (e *NZBEngine) AddNZB(doc *NZBDoc, nzbName, serverID string, category ...st
 	e.order = append(e.order, id)
 	e.mu.Unlock()
 	e.persistSoon()
-	go e.startJob(j)
+	go e.maybeStart(j)
 	return id, nil
 }
 
@@ -377,6 +377,14 @@ func (e *NZBEngine) FetchAndAdd(ctx context.Context, url, serverID string, categ
 }
 
 // ---------- control ----------
+
+func (e *NZBEngine) orderSnapshot() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, len(e.order))
+	copy(out, e.order)
+	return out
+}
 
 func (e *NZBEngine) find(id string) *NZBJob {
 	e.mu.Lock()
@@ -440,6 +448,7 @@ func (e *NZBEngine) Remove(id string, deleteFiles bool) error {
 		_ = os.RemoveAll(j.Dir)
 	}
 	e.persistSoon()
+	go e.promoteQueued()
 	return nil
 }
 

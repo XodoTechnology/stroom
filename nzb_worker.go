@@ -30,6 +30,68 @@ type segTask struct {
 	seg     NZBSegment
 }
 
+// runningCount reports jobs with live worker runtimes.
+func (e *NZBEngine) runningCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, rt := range e.runtimes {
+		select {
+		case <-rt.done:
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+// maybeStart starts a job only if the active-job cap has room — extra
+// jobs stay queued so concurrent worker counts stay bounded (each job
+// spawns up to 64 workers; unbounded adds on a slow disk spawn thousands
+// of write-blocked threads).
+func (e *NZBEngine) maybeStart(j *NZBJob) {
+	max := e.app.configSnapshot().NZBMaxActive
+	if max == 0 {
+		max = 6
+	}
+	if max > 0 && e.runningCount() >= max {
+		j.mu.Lock()
+		if j.Status == "downloading" {
+			j.Status = "queued"
+		}
+		j.mu.Unlock()
+		e.persistSoon()
+		return
+	}
+	e.startJob(j)
+}
+
+// promoteQueued fills freed worker slots with the oldest queued jobs.
+func (e *NZBEngine) promoteQueued() {
+	max := e.app.configSnapshot().NZBMaxActive
+	if max < 0 {
+		return
+	}
+	if max == 0 {
+		max = 6
+	}
+	for _, id := range e.orderSnapshot() {
+		if e.runningCount() >= max {
+			return
+		}
+		j := e.find(id)
+		if j == nil {
+			continue
+		}
+		j.mu.Lock()
+		q := j.Status == "queued"
+		j.mu.Unlock()
+		if q {
+			e.maybeStart(j)
+		}
+	}
+}
+
 // startJob launches the feeder + workers for a job.
 func (e *NZBEngine) startJob(j *NZBJob) {
 	srv := e.serverByID(j.ServerID)
@@ -45,6 +107,17 @@ func (e *NZBEngine) startJob(j *NZBJob) {
 	rt := &nzbRuntime{cancel: cancel, done: make(chan struct{})}
 
 	e.mu.Lock()
+	// Already running — never double-spawn worker armies. Stuck workers
+	// can't observe cancel mid-write, so a second army would just pile
+	// on top of the old one.
+	if old := e.runtimes[j.ID]; old != nil {
+		select {
+		case <-old.done:
+		default:
+			e.mu.Unlock()
+			return
+		}
+	}
 	e.runtimes[j.ID] = rt
 	e.mu.Unlock()
 
@@ -99,12 +172,16 @@ func (e *NZBEngine) startJob(j *NZBJob) {
 
 // resumeJob restarts a paused/queued/failed job (clears failed segs).
 func (e *NZBEngine) resumeJob(j *NZBJob) {
-	// Stop any stale runtime first.
+	// Stop any stale runtime first and wait for its workers to drain —
+	// spawning a fresh army on top of write-blocked workers is how the
+	// goroutine count explodes.
 	e.mu.Lock()
-	if rt := e.runtimes[j.ID]; rt != nil {
-		rt.cancel()
-	}
+	rt := e.runtimes[j.ID]
 	e.mu.Unlock()
+	if rt != nil {
+		rt.cancel()
+		<-rt.done
+	}
 
 	// Rebuild done-state from disk so missing parts get retried.
 	e.rebuildDoneFromDisk(j)
@@ -123,7 +200,7 @@ func (e *NZBEngine) resumeJob(j *NZBJob) {
 	j.Status = "queued"
 	j.mu.Unlock()
 
-	e.startJob(j)
+	e.maybeStart(j)
 }
 
 // feedSegments pushes all pending segment tasks into ch until exhausted or ctx done.
@@ -563,6 +640,7 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 	if verify {
 		go e.repairWithPar(j)
 	}
+	go e.promoteQueued()
 }
 
 // repairWithPar runs par2 verify/repair in the job dir, then resolves the job.
