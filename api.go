@@ -272,7 +272,19 @@ func (a *apiServer) snapshotNow() snapshot {
 	a.snapBuilding = true
 	a.snapMu.Unlock()
 
-	s := a.buildSnapshot()
+	// Cold start must not block indefinitely either — during torrent
+	// restore the engine lock can stay busy for minutes.
+	done := make(chan snapshot, 1)
+	go func() {
+		done <- a.buildSnapshot()
+	}()
+	var s snapshot
+	select {
+	case s = <-done:
+	case <-time.After(20 * time.Second):
+		slog.Warn("initial snapshot build timed out, serving empty")
+		s.Time = time.Now()
+	}
 	a.snapMu.Lock()
 	a.snap, a.snapAt, a.snapBuilding = s, time.Now(), false
 	a.snapMu.Unlock()

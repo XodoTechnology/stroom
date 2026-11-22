@@ -597,6 +597,23 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 			break
 		}
 	}
+	j.mu.Unlock()
+	// par2 detection does ReadDir/LookPath — must run outside j.mu or a
+	// slow scan on a saturated disk wedges every snapshot/save behind it.
+	hasPar := par2ControlFile(j.Dir) != ""
+	par2Ok := par2Available()
+	j.mu.Lock()
+	if j.Status == "done" || j.Status == "paused" {
+		j.mu.Unlock()
+		return
+	}
+	incomplete = false
+	for _, f := range j.Files {
+		if !f.Complete {
+			incomplete = true
+			break
+		}
+	}
 	verify := false
 	needUnpack := false
 	switch {
@@ -606,17 +623,17 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 		// Killed by missing-articles cutoff — the post is dead; repairing
 		// tens of thousands of gaps via par2 is hopeless and slow.
 		j.Status = "error"
-	case !incomplete && par2ControlFile(j.Dir) != "" && par2Available():
+	case !incomplete && hasPar && par2Ok:
 		verify = true // verify integrity; repairs only if needed
 		j.Status = "verifying"
 	case !incomplete:
 		j.Status = "done"
 		j.FinishedAt = time.Now()
 		needUnpack = true
-	case incomplete && par2ControlFile(j.Dir) != "" && par2Available():
+	case incomplete && hasPar && par2Ok:
 		verify = true // repair missing segments from recovery blocks
 		j.Status = "verifying"
-	case incomplete && par2ControlFile(j.Dir) != "":
+	case incomplete && hasPar:
 		j.Status = "error"
 		j.Error = "repair needed but par2 not installed"
 	default:

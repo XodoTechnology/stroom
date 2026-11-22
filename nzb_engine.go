@@ -491,7 +491,6 @@ func (e *NZBEngine) List() []*NZBJob {
 // snapshotLocked builds an API-safe copy + refreshes progress/speed.
 func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	cp := *j
 	cp.mu = nil // never copy the mutex pointer into API snapshots
 	cp.Files = make([]*NZBFileState, len(j.Files))
@@ -528,16 +527,21 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	if cp.Progress > 1 {
 		cp.Progress = 1
 	}
-	// speed from runtime
-	if rt := e.runtimes[j.ID]; rt != nil {
+	j.mu.Unlock()
+	// Runtime speed: read outside j.mu — holding j.mu while taking rt.mu
+	// deadlocks against workers holding rt.mu that need j.mu.
+	e.mu.Lock()
+	rt := e.runtimes[j.ID]
+	e.mu.Unlock()
+	if rt != nil {
 		rt.mu.Lock()
 		now := time.Now()
 		if !rt.lastTS.IsZero() {
 			if dt := now.Sub(rt.lastTS).Seconds(); dt > 0 {
-				rt.down = int64(float64(j.DoneBytes-rt.lastDone) / dt)
+				rt.down = int64(float64(cp.DoneBytes-rt.lastDone) / dt)
 			}
 		}
-		rt.lastDone = j.DoneBytes
+		rt.lastDone = cp.DoneBytes
 		rt.lastTS = now
 		cp.DownSpeed = rt.down
 		rt.mu.Unlock()
