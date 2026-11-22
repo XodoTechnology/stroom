@@ -377,15 +377,19 @@ func (e *NZBEngine) assembleFile(j *NZBJob, fileIdx int) {
 	if missing {
 		os.Remove(tmpPath)
 		// A part vanished (e.g. manual cleanup). Unmark it so a resume retries.
-		j.mu.Lock()
+		var gone []int
 		for pos, seg := range f.SegList {
 			pp := filepath.Join(partsDir, fmt.Sprintf("seg-%06d", pos))
 			if _, serr := os.Stat(pp); serr != nil {
-				if j.doneSet[f.Name][seg.Number] {
-					delete(j.doneSet[f.Name], seg.Number)
-					if f.SegDone > 0 {
-						f.SegDone--
-					}
+				gone = append(gone, seg.Number)
+			}
+		}
+		j.mu.Lock()
+		for _, num := range gone {
+			if j.doneSet[f.Name][num] {
+				delete(j.doneSet[f.Name], num)
+				if f.SegDone > 0 {
+					f.SegDone--
 				}
 			}
 		}
@@ -429,14 +433,33 @@ func (e *NZBEngine) assembleFile(j *NZBJob, fileIdx int) {
 // rebuildDoneFromDisk reconstructs doneSet/SegDone/DoneBytes from .parts files.
 // Called on load and resume; parts on disk are the source of truth.
 func (e *NZBEngine) rebuildDoneFromDisk(j *NZBJob) {
+	// Snapshot what the scan needs under j.mu, then do the directory
+	// walks unlocked — thousands of stats on a busy disk held j.mu for
+	// minutes and stalled every snapshot/pause behind it.
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	type scanTarget struct {
+		fi   int
+		name string
+		dir  string
+		segs []NZBSegment
+	}
+	var targets []scanTarget
 	for fi, f := range j.Files {
 		if f.Complete {
 			continue
 		}
-		dir := e.partsDir(j, fi)
-		entries, err := os.ReadDir(dir)
+		targets = append(targets, scanTarget{fi: fi, name: f.Name, dir: e.partsDir(j, fi), segs: f.SegList})
+	}
+	j.mu.Unlock()
+
+	type scanResult struct {
+		fi        int
+		done      map[int]bool
+		doneBytes int64
+	}
+	var results []scanResult
+	for _, t := range targets {
+		entries, err := os.ReadDir(t.dir)
 		if err != nil {
 			continue
 		}
@@ -447,10 +470,10 @@ func (e *NZBEngine) rebuildDoneFromDisk(j *NZBJob) {
 			if _, err := fmt.Sscanf(en.Name(), "seg-%d", &pos); err != nil {
 				continue
 			}
-			if pos < 0 || pos >= len(f.SegList) {
+			if pos < 0 || pos >= len(t.segs) {
 				continue
 			}
-			seg := f.SegList[pos]
+			seg := t.segs[pos]
 			info, serr := en.Info()
 			if serr != nil {
 				continue
@@ -458,12 +481,20 @@ func (e *NZBEngine) rebuildDoneFromDisk(j *NZBJob) {
 			done[seg.Number] = true
 			doneBytes += info.Size()
 		}
-		// Rebuild sets.
-		j.doneSet[f.Name] = done
-		f.SegDone = len(done)
-		f.DoneBytes = doneBytes
+		results = append(results, scanResult{fi: t.fi, done: done, doneBytes: doneBytes})
 	}
-	// Recompute job DoneBytes.
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range results {
+		f := j.Files[r.fi]
+		if f.Complete {
+			continue // finished while we were scanning — leave its state
+		}
+		j.doneSet[f.Name] = r.done
+		f.SegDone = len(r.done)
+		f.DoneBytes = r.doneBytes
+	}
 	var total int64
 	for _, f := range j.Files {
 		total += f.DoneBytes
@@ -490,6 +521,7 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 		}
 	}
 	verify := false
+	needUnpack := false
 	switch {
 	case j.Status == "paused":
 		// keep paused state
@@ -503,9 +535,7 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 	case !incomplete:
 		j.Status = "done"
 		j.FinishedAt = time.Now()
-		if msg := unpackIfNeeded(j.Dir); msg != "" {
-			j.Error = msg
-		}
+		needUnpack = true
 	case incomplete && par2ControlFile(j.Dir) != "" && par2Available():
 		verify = true // repair missing segments from recovery blocks
 		j.Status = "verifying"
@@ -520,6 +550,16 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 	}
 	j.mu.Unlock()
 	e.persistSoon()
+	// Archive extraction runs outside the job lock — unrar on a multi-GB
+	// payload can take minutes and must not stall the engine.
+	if needUnpack {
+		if msg := unpackIfNeeded(j.Dir); msg != "" {
+			j.mu.Lock()
+			j.Error = msg
+			j.mu.Unlock()
+			e.persistSoon()
+		}
+	}
 	if verify {
 		go e.repairWithPar(j)
 	}
@@ -545,13 +585,14 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 		(maxMissing > 0 && missing > maxMissing)
 	if oversize {
 		unpack := false
+		var rmDirs []string
 		if missing > 0 {
 			j.Status = "error"
 			j.Error = "repair needed but job exceeds par2 limits — failed for re-search"
 		} else {
 			for i := range j.Files {
 				j.Files[i].Complete = true
-				_ = os.RemoveAll(e.partsDir(j, i))
+				rmDirs = append(rmDirs, e.partsDir(j, i))
 			}
 			j.Status = "done"
 			j.FinishedAt = time.Now()
@@ -559,6 +600,9 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 			unpack = true
 		}
 		j.mu.Unlock()
+		for _, d := range rmDirs {
+			_ = os.RemoveAll(d)
+		}
 		if unpack {
 			if msg := unpackIfNeeded(j.Dir); msg != "" {
 				j.mu.Lock()
@@ -596,14 +640,18 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 		return // paused/removed meanwhile
 	}
 	if ok {
+		var rmDirs []string
 		for i := range j.Files {
 			j.Files[i].Complete = true
-			_ = os.RemoveAll(e.partsDir(j, i))
+			rmDirs = append(rmDirs, e.partsDir(j, i))
 		}
 		j.Status = "done"
 		j.FinishedAt = time.Now()
 		j.Error = ""
 		j.mu.Unlock()
+		for _, d := range rmDirs {
+			_ = os.RemoveAll(d)
+		}
 		if msg := unpackIfNeeded(j.Dir); msg != "" {
 			j.mu.Lock()
 			j.Error = msg
@@ -717,9 +765,16 @@ func runPar2Repair(dir string) (bool, string) {
 	if ctrl == "" {
 		return true, ""
 	}
-	cmd := exec.Command("par2", "repair", "-q", "-q", ctrl)
+	// A hung par2 would hold the repair semaphore forever and starve every
+	// queued repair — bound it.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "par2", "repair", "-q", "-q", ctrl)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return false, "par2: timed out after 30m"
+	}
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 300 {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	urlpkg "net/url"
@@ -25,10 +26,11 @@ type apiServer struct {
 	server *http.Server
 	addr   string
 
-	snapMu       sync.Mutex
-	snap         snapshot
-	snapAt       time.Time
-	snapBuilding bool
+	snapMu         sync.Mutex
+	snap           snapshot
+	snapAt         time.Time
+	snapBuilding   bool
+	snapStuckUntil time.Time
 }
 
 func newAPIServer(app *App, addr string) *apiServer {
@@ -260,7 +262,7 @@ func (a *apiServer) snapshotNow() snapshot {
 	if !a.snapAt.IsZero() {
 		s := a.snap
 		stale := time.Since(a.snapAt) > snapshotTTL
-		if stale && !a.snapBuilding {
+		if stale && !a.snapBuilding && time.Now().After(a.snapStuckUntil) {
 			a.snapBuilding = true
 			go a.refreshSnapshot()
 		}
@@ -278,7 +280,24 @@ func (a *apiServer) snapshotNow() snapshot {
 }
 
 func (a *apiServer) refreshSnapshot() {
-	s := a.buildSnapshot()
+	done := make(chan snapshot, 1)
+	go func() {
+		done <- a.buildSnapshot()
+	}()
+	var s snapshot
+	select {
+	case s = <-done:
+	case <-time.After(30 * time.Second):
+		// A build that hangs on an engine lock must not wedge refreshes
+		// forever — serve stale and suppress further builds briefly so we
+		// don't leak a goroutine per request while the lock stays held.
+		slog.Warn("snapshot build timed out, serving stale")
+		a.snapMu.Lock()
+		a.snapBuilding = false
+		a.snapStuckUntil = time.Now().Add(60 * time.Second)
+		a.snapMu.Unlock()
+		return
+	}
 	a.snapMu.Lock()
 	a.snap, a.snapAt, a.snapBuilding = s, time.Now(), false
 	a.snapMu.Unlock()

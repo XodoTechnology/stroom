@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -117,6 +118,7 @@ type NZBEngine struct {
 	runtimes  map[string]*nzbRuntime
 	repairSem chan struct{} // serializes par2 verify/repair — it's heavy disk I/O
 	nzbDir    string // <downloadDir>/nzb
+	activeN   atomic.Int64 // active job count cached by List()
 }
 
 type nzbRuntime struct {
@@ -387,14 +389,18 @@ func (e *NZBEngine) Pause(id string) error {
 	if j == nil {
 		return errNotFound
 	}
+	// j.mu must never be taken under e.mu — workers hold j.mu across
+	// long disk scans (rebuildDoneFromDisk/assembleGapped), which would
+	// wedge every e.mu consumer (adds, listing, save) behind it.
 	e.mu.Lock()
-	if rt := e.runtimes[id]; rt != nil {
+	rt := e.runtimes[id]
+	e.mu.Unlock()
+	if rt != nil {
 		rt.cancel()
 	}
 	j.mu.Lock()
 	j.Status = "paused"
 	j.mu.Unlock()
-	e.mu.Unlock()
 	e.persistSoon()
 	return nil
 }
@@ -461,9 +467,15 @@ func (e *NZBEngine) List() []*NZBJob {
 	}
 	e.mu.Unlock()
 	out := make([]*NZBJob, 0, len(jobs))
+	var active int64
 	for _, j := range jobs {
-		out = append(out, e.snapshotLocked(j))
+		s := e.snapshotLocked(j)
+		if s.Status == "downloading" || s.Status == "queued" {
+			active++
+		}
+		out = append(out, s)
 	}
+	e.activeN.Store(active)
 	return out
 }
 
@@ -526,19 +538,11 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	return &cp
 }
 
+// ActiveCount returns the count cached by the last List() — taking j.mu
+// under e.mu here meant one job whose lock is held by slow disk work
+// (unpack, parts rebuild) wedged the entire engine behind e.mu.
 func (e *NZBEngine) ActiveCount() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	n := 0
-	for _, j := range e.jobs {
-		j.mu.Lock()
-		st := j.Status
-		j.mu.Unlock()
-		if st == "downloading" || st == "queued" {
-			n++
-		}
-	}
-	return n
+	return int(e.activeN.Load())
 }
 
 // GlobalDownSpeed sums the cached per-job download speeds (updated by
@@ -546,9 +550,13 @@ func (e *NZBEngine) ActiveCount() int {
 // taken microseconds after List() would zero out rt.down for the snapshot.
 func (e *NZBEngine) GlobalDownSpeed() int64 {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	var sum int64
+	rts := make([]*nzbRuntime, 0, len(e.runtimes))
 	for _, rt := range e.runtimes {
+		rts = append(rts, rt)
+	}
+	e.mu.Unlock()
+	var sum int64
+	for _, rt := range rts {
 		rt.mu.Lock()
 		sum += rt.down
 		rt.mu.Unlock()

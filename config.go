@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/time/rate"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -69,6 +70,11 @@ type Config struct {
 	// Negative value on either disables that limit.
 	Par2MaxJobMB     int64 `json:"par2MaxJobMB,omitempty"`
 	Par2MaxMissingMB int64 `json:"par2MaxMissingMB,omitempty"`
+	// TorrentMaxActive caps how many torrents may be actively downloading
+	// or resolving metadata at once — completed/seeding ones don't count.
+	// Stalled actives are parked and rotated back in after a cooldown.
+	// 0 = default (10), negative = disable the queue.
+	TorrentMaxActive int `json:"torrentMaxActive,omitempty"`
 	// SeedRatioLimit pauses seeding torrents at this share ratio (0 = seed forever).
 	SeedRatioLimit float64 `json:"seedRatio,omitempty"`
 	// SeedTimeMin pauses seeding after this many minutes (0 = no limit).
@@ -287,8 +293,22 @@ func fileExists(p string) bool {
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
 		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// Keep the previous good file as .bak — the state files are small and
+	// this is the only recovery path if the live file is ever lost.
+	if prev, err := os.ReadFile(path); err == nil && len(prev) > 0 {
+		_ = os.WriteFile(path+".bak", prev, perm)
 	}
 	return os.Rename(tmp, path)
 }
@@ -301,7 +321,15 @@ func readJSON(path string, v any) error {
 		}
 		return err
 	}
-	return json.Unmarshal(b, v)
+	if err := json.Unmarshal(b, v); err != nil {
+		// A crash mid-write can leave a truncated file — don't die on it.
+		// Preserve it for forensics and continue with empty state.
+		slog.Warn("state file corrupt, starting empty",
+			"path", path, "err", err)
+		_ = os.Rename(path, path+".corrupt")
+		return nil
+	}
+	return nil
 }
 
 func writeJSON(path string, v any) error {

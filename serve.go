@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -104,6 +105,11 @@ func runServe(args []string) error {
 		if err := api.server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			logErr("http: %v", err)
 		}
+	}()
+	// Localhost-only pprof — /debug/pprof/goroutine for diagnosing lock
+	// stalls without killing the process for a SIGQUIT dump.
+	go func() {
+		_ = http.ListenAndServe("127.0.0.1:6060", nil)
 	}()
 	watchCtx, watchCancel := context.WithCancel(context.Background())
 	defer watchCancel()

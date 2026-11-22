@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,12 @@ type torrentStateEntry struct {
 	Sources    []string       `json:"sources,omitempty"`
 	DhtNodes   []string       `json:"dht,omitempty"`
 	Paused     bool           `json:"paused"`
+	// AutoPaused marks entries parked by the active-queue enforcer (as
+	// opposed to a user/client pause) — only these are auto-promoted when
+	// a slot frees. StalledAt records when a download was parked for
+	// stalling; it becomes re-eligible after a cooldown.
+	AutoPaused bool           `json:"autoPaused,omitempty"`
+	StalledAt  time.Time      `json:"stalledAt,omitempty"`
 	CustomName string         `json:"customname,omitempty"`
 	MaxConns   int            `json:"maxconns,omitempty"`
 	Dir        string         `json:"dir"`
@@ -69,6 +76,7 @@ type TorrentEngine struct {
 	ulLim     int64
 	seedSince map[string]time.Time // first-observed-seeding time per ih
 	limited   map[string]bool      // already auto-paused by seed limits
+	stallSince map[string]time.Time // when an active torrent last had ~0 progress
 	stopLim   chan struct{}
 }
 
@@ -82,9 +90,10 @@ func NewTorrentEngine(app *App) (*TorrentEngine, error) {
 		cats:      make(map[string]string),
 		rates:     make(map[string]*rateSample),
 		lastRates: make(map[string]lastRate),
-		seedSince: make(map[string]time.Time),
-		limited:   make(map[string]bool),
-		stopLim:   make(chan struct{}),
+		seedSince:  make(map[string]time.Time),
+		limited:    make(map[string]bool),
+		stallSince: make(map[string]time.Time),
+		stopLim:    make(chan struct{}),
 	}
 
 	base := filepath.Join(app.Config.DownloadDir, "torrents")
@@ -191,6 +200,7 @@ func NewTorrentEngine(app *App) (*TorrentEngine, error) {
 	}
 	e.client = cl
 	go e.seedLimitLoop()
+	go e.queueLoop()
 	return e, nil
 }
 
@@ -574,11 +584,13 @@ func (e *TorrentEngine) Pause(ih string) error {
 			return err
 		}
 		st.Paused = true
+		st.AutoPaused = false
 		e.persistSoon()
 		return nil
 	}
 	if st != nil {
 		st.Paused = true
+		st.AutoPaused = false
 	}
 	if t != nil {
 		t.DisallowDataDownload()
@@ -598,6 +610,8 @@ func (e *TorrentEngine) Resume(ih string) error {
 			return err
 		}
 		st.Paused = false
+		st.AutoPaused = false
+		st.StalledAt = time.Time{}
 		e.persistSoon()
 		// Ghost entry with no live torrent — re-add so it actually resumes.
 		go e.restoreTorrent(st)
@@ -618,6 +632,8 @@ func (e *TorrentEngine) Resume(ih string) error {
 	}
 	if st != nil {
 		st.Paused = false
+		st.AutoPaused = false
+		st.StalledAt = time.Time{}
 	}
 	e.mu.Lock()
 	delete(e.limited, ih)
@@ -718,6 +734,178 @@ func (e *TorrentEngine) SetRateLimits(down, up int64) {
 			e.ulLimiter.SetLimit(rate.Limit(up))
 		}
 	}
+}
+
+// queueLoop enforces TorrentMaxActive: at most N torrents may be in
+// downloading/metadata state at once (done + seeding don't count).
+// Actives that stall get parked and rotated to the back of the queue so
+// dead releases can't clog the slots; queue-parked entries promote back
+// oldest-first, with a cooldown on stall-parked ones.
+func (e *TorrentEngine) queueLoop() {
+	tick := time.NewTicker(20 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-e.stopLim:
+			return
+		case <-tick.C:
+		}
+		e.enforceQueue()
+	}
+}
+
+func (e *TorrentEngine) enforceQueue() {
+	max := e.app.configSnapshot().TorrentMaxActive
+	if max == 0 {
+		max = 10
+	}
+	if max < 0 {
+		return
+	}
+	const stallRate = 4096 // bytes/s — below this counts as stalled
+	const (
+		dlGrace   = 90 * time.Second
+		metaGrace = 3 * time.Minute
+		stallCool = 30 * time.Minute
+	)
+	now := time.Now()
+
+	type act struct {
+		ih    string
+		st    *torrentStateEntry
+		down  int64
+		meta  bool
+		added time.Time
+	}
+	var active []act
+	for _, t := range e.client.Torrents() {
+		ih := t.InfoHash().HexString()
+		st := e.stateFor(ih)
+		if st != nil && st.Paused {
+			continue
+		}
+		info := t.Info() != nil
+		if info && t.Length() > 0 && t.BytesCompleted() >= t.Length() {
+			continue // done/seeding — not an active slot
+		}
+		added := now
+		if st != nil && !st.AddedAt.IsZero() {
+			added = st.AddedAt
+		}
+		active = append(active, act{
+			ih: ih, st: st, meta: !info, added: added,
+			down: e.lastRateFor(ih).down,
+		})
+	}
+
+	// Park stalled actives — they go back in the queue on cooldown.
+	var live []act
+	e.mu.Lock()
+	for _, a := range active {
+		grace := dlGrace
+		if a.meta {
+			grace = metaGrace
+		}
+		if a.down >= stallRate {
+			delete(e.stallSince, a.ih)
+			live = append(live, a)
+			continue
+		}
+		since, ok := e.stallSince[a.ih]
+		if !ok {
+			e.stallSince[a.ih] = now
+			live = append(live, a)
+			continue
+		}
+		if now.Sub(since) < grace {
+			live = append(live, a)
+			continue
+		}
+		delete(e.stallSince, a.ih)
+	}
+	inQ := make(map[string]bool, len(active))
+	for _, a := range active {
+		inQ[a.ih] = true
+	}
+	for ih := range e.stallSince {
+		if !inQ[ih] {
+			delete(e.stallSince, ih)
+		}
+	}
+	e.mu.Unlock()
+
+	liveSet := make(map[string]bool, len(live))
+	for _, a := range live {
+		liveSet[a.ih] = true
+	}
+	for _, a := range active {
+		if !liveSet[a.ih] {
+			e.parkForQueue(a.ih, true)
+		}
+	}
+	active = live
+
+	// Over the cap: park extras — slowest first, newest breaks ties.
+	if len(active) > max {
+		sort.SliceStable(active, func(i, j int) bool {
+			if active[i].down != active[j].down {
+				return active[i].down < active[j].down
+			}
+			return active[i].added.After(active[j].added)
+		})
+		for _, a := range active[max:] {
+			e.parkForQueue(a.ih, false)
+		}
+		active = active[:max]
+	}
+
+	// Under the cap: promote queue-parked entries, oldest first. Stall-
+	// parked entries wait out their cooldown first.
+	if slots := max - len(active); slots > 0 {
+		e.mu.Lock()
+		var next []*torrentStateEntry
+		for _, ih := range e.order {
+			st := e.states[ih]
+			if st == nil || !st.Paused || !st.AutoPaused {
+				continue
+			}
+			if !st.StalledAt.IsZero() && now.Sub(st.StalledAt) < stallCool {
+				continue
+			}
+			next = append(next, st)
+			if len(next) >= slots {
+				break
+			}
+		}
+		e.mu.Unlock()
+		for _, st := range next {
+			e.unparkForQueue(st.IH)
+		}
+	}
+}
+
+// parkForQueue pauses a torrent as a queue-managed park (eligible for
+// auto-promotion later). stalled marks it as rotated-out for cooldown.
+func (e *TorrentEngine) parkForQueue(ih string, stalled bool) {
+	_ = e.Pause(ih)
+	e.mu.Lock()
+	if st := e.states[ih]; st != nil {
+		st.AutoPaused = true
+		if stalled {
+			st.StalledAt = time.Now()
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *TorrentEngine) unparkForQueue(ih string) {
+	e.mu.Lock()
+	if st := e.states[ih]; st != nil {
+		st.AutoPaused = false
+		st.StalledAt = time.Time{}
+	}
+	e.mu.Unlock()
+	_ = e.Resume(ih)
 }
 
 // seedLimitLoop enforces global SeedRatioLimit / SeedTimeMin: completed
