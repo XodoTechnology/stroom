@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 )
 
@@ -34,6 +35,9 @@ func main() {
 	// D-state threads and take the host with it. Crash instead — the
 	// service manager restarts into a bounded state.
 	debug.SetMaxThreads(3000)
+	// Contention diagnostics for pprof — cheap enough to leave on.
+	runtime.SetMutexProfileFraction(5)
+	runtime.SetBlockProfileRate(1_000_000)
 	attachParentConsole() // windows: restore stdio when run from a terminal
 	args := os.Args[1:]
 	cmd := "serve"

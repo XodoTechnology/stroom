@@ -119,6 +119,7 @@ type NZBEngine struct {
 	repairSem chan struct{} // serializes par2 verify/repair — it's heavy disk I/O
 	nzbDir    string // <downloadDir>/nzb
 	activeN   atomic.Int64 // active job count cached by List()
+	snapCache map[string]*NZBJob // last-good snapshots; served when j.mu is busy
 }
 
 type nzbRuntime struct {
@@ -140,6 +141,7 @@ func NewNZBEngine(app *App) (*NZBEngine, error) {
 		pools:    make(map[string]*nntpPool),
 		runtimes: make(map[string]*nzbRuntime),
 		repairSem: make(chan struct{}, 1),
+		snapCache: map[string]*NZBJob{},
 		nzbDir:   filepath.Join(app.Config.DownloadDir, "nzb"),
 	}
 	if err := ensureDir(e.nzbDir); err != nil {
@@ -202,7 +204,23 @@ func (e *NZBEngine) Save() error {
 
 	var out nzbStateFile
 	for _, j := range jobs {
-		j.mu.Lock()
+		if !j.mu.TryLock() {
+			// Job lock is held elsewhere — persist the last-good snapshot
+			// instead of stalling the entire save behind one busy job.
+			e.mu.Lock()
+			cp := e.snapCache[j.ID]
+			e.mu.Unlock()
+			if cp == nil {
+				continue
+			}
+			out.Jobs = append(out.Jobs, persistedNZBJob{
+				ID: cp.ID, Name: cp.Name, ServerID: cp.ServerID, Dir: cp.Dir,
+				Status: cp.Status, Error: cp.Error,
+				TotalBytes: cp.TotalBytes, DoneBytes: cp.DoneBytes,
+				AddedAt: cp.AddedAt, Files: cp.Files,
+			})
+			continue
+		}
 		files := make([]*NZBFileState, len(j.Files))
 		for i, f := range j.Files {
 			fc := *f
@@ -489,8 +507,19 @@ func (e *NZBEngine) List() []*NZBJob {
 }
 
 // snapshotLocked builds an API-safe copy + refreshes progress/speed.
+// Uses TryLock + a last-good cache: a job whose lock is held by slow
+// disk work must not wedge the whole snapshot behind it.
 func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
-	j.mu.Lock()
+	if !j.mu.TryLock() {
+		e.mu.Lock()
+		cp := e.snapCache[j.ID]
+		e.mu.Unlock()
+		if cp != nil {
+			return cp
+		}
+		// No snapshot yet — report a minimal placeholder.
+		return &NZBJob{ID: j.ID, Kind: j.Kind, Name: j.Name, Status: "busy"}
+	}
 	cp := *j
 	cp.mu = nil // never copy the mutex pointer into API snapshots
 	cp.Files = make([]*NZBFileState, len(j.Files))
@@ -548,6 +577,9 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	} else {
 		cp.DownSpeed = 0
 	}
+	e.mu.Lock()
+	e.snapCache[j.ID] = &cp
+	e.mu.Unlock()
 	return &cp
 }
 

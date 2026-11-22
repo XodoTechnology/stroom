@@ -313,7 +313,9 @@ func (e *TorrentEngine) restoreTorrent(s *torrentStateEntry) {
 		t.DisallowDataDownload()
 		t.DisallowDataUpload()
 	}
-	e.onTorrentReady(t, s)
+	// Async: GotInfo can take minutes for cold magnets, and restoreSem
+	// slots held waiting for metadata stall the whole restore wave.
+	go e.onTorrentReady(t, s)
 }
 
 func mergeTrackers(a, b [][]string) [][]string {
