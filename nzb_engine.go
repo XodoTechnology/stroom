@@ -540,9 +540,6 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	}
 	cp.TotalBytes = total
 	cp.DoneBytes = done
-	if cp.ServerName == "" {
-		cp.ServerName = e.ServerName(j.ServerID)
-	}
 	cp.SegmentsTotal = segs
 	cp.SegmentsDone = segDone
 	cp.SegmentsFailed = segFail
@@ -557,8 +554,11 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 		cp.Progress = 1
 	}
 	j.mu.Unlock()
-	// Runtime speed: read outside j.mu — holding j.mu while taking rt.mu
-	// deadlocks against workers holding rt.mu that need j.mu.
+	// ServerName + runtime speed: read outside j.mu — taking cfgMu/rt.mu
+	// under j.mu meant a stalled config lock wedged every job waiter.
+	if cp.ServerName == "" {
+		cp.ServerName = e.ServerName(j.ServerID)
+	}
 	e.mu.Lock()
 	rt := e.runtimes[j.ID]
 	e.mu.Unlock()

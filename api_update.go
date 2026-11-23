@@ -36,8 +36,8 @@ func (a *App) refreshUpdate(ctx context.Context, markChecked bool) *updateInfo {
 	if markChecked {
 		a.lockConfig()
 		a.Config.LastUpdateCheck = time.Now().UTC().Format(time.RFC3339)
-		_ = a.saveConfig()
 		a.unlockConfig()
+		_ = a.saveConfig()
 	}
 	return info
 }

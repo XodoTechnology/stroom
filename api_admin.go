@@ -181,7 +181,6 @@ func (a *apiServer) handleServersSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.app.lockConfig()
-	defer a.app.unlockConfig()
 	old := map[string]NNTPServer{}
 	for _, s := range a.app.Config.NNTPServers {
 		old[s.ID] = s
@@ -208,6 +207,7 @@ func (a *apiServer) handleServersSet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.app.Config.NNTPServers = req.Servers
+	a.app.unlockConfig()
 	if err := a.app.saveConfig(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -247,7 +247,6 @@ func (a *apiServer) handleServerTest(w http.ResponseWriter, r *http.Request) {
 func (a *apiServer) handleServerDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	a.app.lockConfig()
-	defer a.app.unlockConfig()
 	var out []NNTPServer
 	for _, s := range a.app.Config.NNTPServers {
 		if s.ID != id {
@@ -255,6 +254,7 @@ func (a *apiServer) handleServerDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.app.Config.NNTPServers = out
+	a.app.unlockConfig()
 	if err := a.app.saveConfig(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -292,7 +292,6 @@ func (a *apiServer) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.app.lockConfig()
-	defer a.app.unlockConfig()
 	cfg := &a.app.Config
 	restart := []string{}
 	setStr := func(dst *string, v *string, tag string) {
@@ -341,18 +340,23 @@ func (a *apiServer) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 	if req.WatchDir != nil {
 		cfg.WatchDir = *req.WatchDir
 	}
-	if req.DownloadLimit != nil || req.UploadLimit != nil {
+	haveLim := req.DownloadLimit != nil || req.UploadLimit != nil
+	if haveLim {
 		if req.DownloadLimit != nil {
 			cfg.DownloadLimit = *req.DownloadLimit
 		}
 		if req.UploadLimit != nil {
 			cfg.UploadLimit = *req.UploadLimit
 		}
-		a.app.Torrent.SetRateLimits(cfg.DownloadLimit, cfg.UploadLimit)
+	}
+	dl, ul := cfg.DownloadLimit, cfg.UploadLimit
+	a.app.unlockConfig()
+	if haveLim {
+		a.app.Torrent.SetRateLimits(dl, ul)
 		// Shared bucket: NZB engine rides the same limiter.
 		a.app.downloadLimiter().SetLimit(rate.Inf)
-		if cfg.DownloadLimit > 0 {
-			a.app.downloadLimiter().SetLimit(rate.Limit(cfg.DownloadLimit))
+		if dl > 0 {
+			a.app.downloadLimiter().SetLimit(rate.Limit(dl))
 		}
 	}
 	if err := a.app.saveConfig(); err != nil {

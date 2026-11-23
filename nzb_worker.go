@@ -83,7 +83,11 @@ func (e *NZBEngine) promoteQueued() {
 		if j == nil {
 			continue
 		}
-		j.mu.Lock()
+		// Skip jobs whose lock is busy rather than jamming promotion
+		// behind them — a wedged job must not stall the whole queue.
+		if !j.mu.TryLock() {
+			continue
+		}
 		q := j.Status == "queued"
 		j.mu.Unlock()
 		if q {
@@ -126,11 +130,13 @@ func (e *NZBEngine) startJob(j *NZBJob) {
 	if j.StartedAt.IsZero() {
 		j.StartedAt = time.Now()
 	}
-	// Pre-create parts dirs.
-	for i := range j.Files {
+	fileCount := len(j.Files)
+	j.mu.Unlock()
+	// Pre-create parts dirs outside the lock — MkdirAll on a saturated
+	// disk held j.mu for minutes and jammed promoteQueued/snapshots.
+	for i := 0; i < fileCount; i++ {
 		_ = ensureDir(e.partsDir(j, i))
 	}
-	j.mu.Unlock()
 
 	workers := srv.Connections
 	if workers <= 0 {
@@ -300,6 +306,8 @@ func (e *NZBEngine) doSegment(ctx context.Context, j *NZBJob, rt *nzbRuntime, po
 		return
 	}
 	// Failed after retries — nothing was committed, just record it.
+	// configSnapshot takes cfgMu — never under j.mu.
+	abortPct := e.app.configSnapshot().NZBMissingAbortPct
 	abort := false
 	j.mu.Lock()
 	if !j.failedSet[f.Name][t.seg.Number] {
@@ -309,7 +317,7 @@ func (e *NZBEngine) doSegment(ctx context.Context, j *NZBJob, rt *nzbRuntime, po
 	// SABnzbd-style dead-post cutoff: if too many attempted articles are
 	// missing on every provider, the rest of the post is almost certainly
 	// gone too — stop hammering servers and fail the job now.
-	if pct := e.app.configSnapshot().NZBMissingAbortPct; pct > 0 && !j.Aborted {
+	if pct := abortPct; pct > 0 && !j.Aborted {
 		var attempted, failed int
 		for _, fj := range j.Files {
 			attempted += fj.SegDone + len(fj.Failed)

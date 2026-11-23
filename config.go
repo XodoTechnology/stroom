@@ -218,15 +218,16 @@ func loadConfig(dataDir string) (Config, error) {
 }
 
 func (a *App) saveConfig() error {
+	// Snapshot under RLock — callers must not hold cfgMu across the
+	// disk write (a stalled write would block every configSnapshot).
+	a.cfgMu.RLock()
 	b, err := json.MarshalIndent(a.Config, "", "  ")
+	a.cfgMu.RUnlock()
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(a.DataDir, "config.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o600)
+	return writeFileAtomic(path, b, 0o600)
 }
 
 func (a *App) saveState() error {
