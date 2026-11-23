@@ -550,7 +550,7 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	} else if total > 0 {
 		cp.Progress = float64(done) / float64(total)
 	}
-	if cp.Progress > 1 {
+	if cp.Progress > 1 || cp.Status == "done" || cp.Status == "seeding" {
 		cp.Progress = 1
 	}
 	j.mu.Unlock()

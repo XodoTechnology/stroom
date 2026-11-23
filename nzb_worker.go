@@ -697,6 +697,7 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 				j.Files[i].Complete = true
 				rmDirs = append(rmDirs, e.partsDir(j, i))
 			}
+			reconcileComplete(j)
 			j.Status = "done"
 			j.FinishedAt = time.Now()
 			j.Error = ""
@@ -748,6 +749,7 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 			j.Files[i].Complete = true
 			rmDirs = append(rmDirs, e.partsDir(j, i))
 		}
+		reconcileComplete(j)
 		j.Status = "done"
 		j.FinishedAt = time.Now()
 		j.Error = ""
@@ -771,6 +773,22 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 // order, missing segments zero-filled. Gap size = decoded size implied by the
 // encoded/decoded ratio of present parts; the final segment's gap is clamped
 // so the file lands exactly at TotalBytes.
+// reconcileComplete syncs the display counters for completed files —
+// repair/verify paths mark Complete wholesale (par2-verified bytes)
+// without bumping SegDone, so progress would stick at ~90-97%.
+// Caller must hold j.mu.
+func reconcileComplete(j *NZBJob) {
+	var done int64
+	for _, f := range j.Files {
+		if f.Complete {
+			f.SegDone = f.Segments
+			f.DoneBytes = f.TotalBytes
+		}
+		done += f.DoneBytes
+	}
+	j.DoneBytes = done
+}
+
 func (e *NZBEngine) assembleGapped(j *NZBJob, fileIdx int) error {
 	f := j.Files[fileIdx]
 
