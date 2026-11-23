@@ -550,7 +550,15 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	} else if total > 0 {
 		cp.Progress = float64(done) / float64(total)
 	}
-	if cp.Progress > 1 || cp.Status == "done" || cp.Status == "seeding" {
+	if cp.Status == "done" || cp.Status == "seeding" {
+		// Terminal jobs are verified complete — persisted counters can
+		// lag after repair/parts-cleanup; report full for every field
+		// the UI uses, not just Progress.
+		cp.Progress = 1
+		cp.DoneBytes = cp.TotalBytes
+		cp.SegmentsDone = cp.SegmentsTotal
+		cp.SegmentsFailed = 0
+	} else if cp.Progress > 1 {
 		cp.Progress = 1
 	}
 	j.mu.Unlock()
