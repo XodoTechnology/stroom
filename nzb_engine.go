@@ -116,10 +116,11 @@ type NZBEngine struct {
 	persistMu sync.Mutex
 	persistT  *time.Timer
 	runtimes  map[string]*nzbRuntime
-	repairSem chan struct{} // serializes par2 verify/repair — it's heavy disk I/O
-	nzbDir    string // <downloadDir>/nzb
-	activeN   atomic.Int64 // active job count cached by List()
+	repairSem chan struct{}      // serializes par2 verify/repair — it's heavy disk I/O
+	nzbDir    string             // <downloadDir>/nzb
+	activeN   atomic.Int64       // active job count cached by List()
 	snapCache map[string]*NZBJob // last-good snapshots; served when j.mu is busy
+	stop      chan struct{}      // closed by Close() to end promoteLoop
 }
 
 type nzbRuntime struct {
@@ -136,21 +137,24 @@ type nzbRuntime struct {
 
 func NewNZBEngine(app *App) (*NZBEngine, error) {
 	e := &NZBEngine{
-		app:      app,
-		jobs:     make(map[string]*NZBJob),
-		pools:    make(map[string]*nntpPool),
-		runtimes: make(map[string]*nzbRuntime),
+		app:       app,
+		jobs:      make(map[string]*NZBJob),
+		pools:     make(map[string]*nntpPool),
+		runtimes:  make(map[string]*nzbRuntime),
 		repairSem: make(chan struct{}, 1),
 		snapCache: map[string]*NZBJob{},
-		nzbDir:   filepath.Join(app.Config.DownloadDir, "nzb"),
+		nzbDir:    filepath.Join(app.Config.DownloadDir, "nzb"),
+		stop:      make(chan struct{}),
 	}
 	if err := ensureDir(e.nzbDir); err != nil {
 		return nil, err
 	}
+	go e.promoteLoop()
 	return e, nil
 }
 
 func (e *NZBEngine) Close() {
+	close(e.stop)
 	e.mu.Lock()
 	for _, rt := range e.runtimes {
 		rt.cancel()

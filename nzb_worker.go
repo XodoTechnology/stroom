@@ -66,6 +66,23 @@ func (e *NZBEngine) maybeStart(j *NZBJob) {
 	e.startJob(j)
 }
 
+// promoteLoop periodically retries queued jobs. Promotion is otherwise
+// purely event-driven (job finalize/remove), so a missed trigger can
+// strand the queue with free worker slots — observed as jobs sitting in
+// 'queued' for hours while nothing downloads.
+func (e *NZBEngine) promoteLoop() {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-e.stop:
+			return
+		case <-t.C:
+			e.promoteQueued()
+		}
+	}
+}
+
 // promoteQueued fills freed worker slots with the oldest queued jobs.
 func (e *NZBEngine) promoteQueued() {
 	max := e.app.configSnapshot().NZBMaxActive
@@ -760,6 +777,7 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 		if msg := unpackIfNeeded(j.Dir); msg != "" {
 			j.mu.Lock()
 			j.Error = msg
+			j.mu.Unlock()
 		}
 		j.mu.Lock()
 	} else {
