@@ -1,7 +1,6 @@
 package main
 
 import (
-	"sync"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -16,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -235,7 +235,7 @@ type snapshot struct {
 func (a *apiServer) buildSnapshot() snapshot {
 	tjobs := a.app.Torrent.List()
 	gs := a.app.Torrent.GlobalStats()
-	gs.NZBJobs = a.app.NZB.ActiveCount()
+	gs.NZBJobs = a.app.NZB.TotalCount()
 	gs.DownloadSpeed += a.app.NZB.GlobalDownSpeed()
 	return snapshot{
 		Version:  a.app.version,

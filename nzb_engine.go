@@ -119,6 +119,7 @@ type NZBEngine struct {
 	repairSem chan struct{}      // serializes par2 verify/repair — it's heavy disk I/O
 	nzbDir    string             // <downloadDir>/nzb
 	activeN   atomic.Int64       // active job count cached by List()
+	totalN    atomic.Int64       // total job count cached by List()
 	snapCache map[string]*NZBJob // last-good snapshots; served when j.mu is busy
 	stop      chan struct{}      // closed by Close() to end promoteLoop
 }
@@ -507,6 +508,7 @@ func (e *NZBEngine) List() []*NZBJob {
 		out = append(out, s)
 	}
 	e.activeN.Store(active)
+	e.totalN.Store(int64(len(out)))
 	return out
 }
 
@@ -600,6 +602,12 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 // (unpack, parts rebuild) wedged the entire engine behind e.mu.
 func (e *NZBEngine) ActiveCount() int {
 	return int(e.activeN.Load())
+}
+
+// TotalCount returns all NZB jobs (any status) cached by the last List() —
+// matches the torrent side's total-job semantics for the UI counter.
+func (e *NZBEngine) TotalCount() int {
+	return int(e.totalN.Load())
 }
 
 // GlobalDownSpeed sums the cached per-job download speeds (updated by
