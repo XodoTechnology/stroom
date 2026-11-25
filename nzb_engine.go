@@ -310,6 +310,30 @@ func (e *NZBEngine) AddNZB(doc *NZBDoc, nzbName, serverID string, category ...st
 		return "", fmt.Errorf("unknown server %q", serverID)
 	}
 
+	// Dedupe: regrab sweeps re-dispatch the same release — if an identical
+	// job is already in-flight, hand back its id instead of queueing a copy.
+	norm := strings.ToLower(strings.TrimSpace(nzbName))
+	e.mu.Lock()
+	for _, ex := range e.jobs {
+		if ex == nil || strings.ToLower(ex.Name) != norm {
+			continue
+		}
+		if !ex.mu.TryLock() {
+			// Busy job — conservatively treat as live.
+			id0 := ex.ID
+			e.mu.Unlock()
+			return id0, nil
+		}
+		st := ex.Status
+		id0 := ex.ID
+		ex.mu.Unlock()
+		if st != "done" && st != "error" {
+			e.mu.Unlock()
+			return id0, nil
+		}
+	}
+	e.mu.Unlock()
+
 	id := e.ids.next("nzb")
 	dirName := sanitizeName(nzbName)
 	if dirName == "" || dirName == "nzb" {
