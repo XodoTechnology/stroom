@@ -114,6 +114,7 @@ type NZBEngine struct {
 	pools     map[string]*nntpPool
 	ids       idGen
 	persistMu sync.Mutex
+	saveMu    sync.Mutex
 	persistT  *time.Timer
 	runtimes  map[string]*nzbRuntime
 	repairSem chan struct{}      // serializes par2 verify/repair — it's heavy disk I/O
@@ -194,6 +195,10 @@ func (e *NZBEngine) statePath() string {
 }
 
 func (e *NZBEngine) Save() error {
+	// Serialize writers — Close()'s direct Save can overlap a persistSoon
+	// timer's Save; concurrent writes must never race on the state file.
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
 	// Grab job pointers under e.mu only — a worker holding j.mu across
 	// disk I/O (rebuild, assemble) must not stall e.mu and every
 	// add/list behind it. Snapshot, marshal and write all happen after
@@ -552,13 +557,10 @@ func (e *NZBEngine) snapshotLocked(j *NZBJob) *NZBJob {
 	}
 	cp := *j
 	cp.mu = nil // never copy the mutex pointer into API snapshots
-	cp.Files = make([]*NZBFileState, len(j.Files))
-	for i, f := range j.Files {
-		fc := *f
-		fc.SegList = nil // don't ship segment lists in snapshots
-		fc.Failed = append([]int{}, f.Failed...)
-		cp.Files[i] = &fc
-	}
+	// Files stay out of the state payload — at ~2k jobs the serialized
+	// per-file state was pushing /api/state to 16MB+/25s responses. The
+	// UI lazy-loads per-job files via /api/jobs/{kind}/{id}/files.
+	cp.Files = nil
 	var total, done int64
 	var segs, segDone, segFail int
 	for _, f := range j.Files {

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // NNTPServer describes a Usenet news server used for NZB downloads.
@@ -298,7 +299,10 @@ func fileExists(p string) bool {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
+	// Unique tmp name — two concurrent writers sharing one .tmp interleave
+	// their writes and rename garbage into place (this corrupted the 245MB
+	// nzb-state). Unique names make every rename a complete, coherent file.
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return err
@@ -328,7 +332,18 @@ func readJSON(path string, v any) error {
 		return err
 	}
 	if err := json.Unmarshal(b, v); err != nil {
-		// A crash mid-write can leave a truncated file — don't die on it.
+		// Main file unreadable — try the .bak kept by writeFileAtomic before
+		// giving up. A killed mid-write restart should recover the queue,
+		// not drop it.
+		if bb, berr := os.ReadFile(path + ".bak"); berr == nil {
+			if uerr := json.Unmarshal(bb, v); uerr == nil {
+				slog.Warn("state file corrupt — recovered from .bak",
+					"path", path, "err", err)
+				_ = os.Rename(path, path+".corrupt")
+				_ = os.WriteFile(path, bb, 0o600)
+				return nil
+			}
+		}
 		// Preserve it for forensics and continue with empty state.
 		slog.Warn("state file corrupt, starting empty",
 			"path", path, "err", err)
