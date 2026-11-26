@@ -138,7 +138,26 @@ function jobActionBtns(kind, id, paused, status) {
   return `<td class="col-act">${b}</td>`;
 }
 
+function bucketStats(list, isDone, isErr) {
+  let inc = 0, comp = 0, err = 0;
+  for (const j of list) {
+    if (isErr(j)) err++;
+    else if (isDone(j)) comp++;
+    else inc++;
+  }
+  return [inc, comp, err];
+}
+function fmtQueueStats(el, noun, list, isDone, isErr, paused) {
+  const [inc, comp, err] = bucketStats(list, isDone, isErr);
+  el.textContent = `${list.length} ${noun} — ${inc} incomplete · ${comp} complete` +
+    (err ? ` · ${err} error` : "") + (paused ? " · ⏸" : "");
+}
+
 function renderTorrents(list) {
+  fmtQueueStats($("#torrentStats"), "torrents", list,
+    t => (t.done || 0) > 0 && t.size > 0 && (t.done || 0) >= t.size,
+    t => t.status === "error",
+    !!(state.data?.config?.torrentPaused));
   const f = $("#filterT").value.toLowerCase();
   const rows = $("#torrentRows");
   const filtered = sortJobs(list.filter(t => !f || (t.name || "").toLowerCase().includes(f) || (t.hash || "").includes(f)), "t");
@@ -165,6 +184,10 @@ function renderTorrents(list) {
 }
 
 function renderNZB(list) {
+  fmtQueueStats($("#nzbStats"), "NZBs", list,
+    j => j.status === "done",
+    j => j.status === "error",
+    !!(state.data?.config?.nzbPaused));
   const f = $("#filterN").value.toLowerCase();
   const rows = $("#nzbRows");
   const filtered = sortJobs(list.filter(j => !f || (j.name || "").toLowerCase().includes(f)), "n");
