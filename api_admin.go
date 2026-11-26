@@ -370,6 +370,50 @@ func (a *apiServer) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 	writeJSONResp(w, resp)
 }
 
+// handlePause toggles the global per-kind pause gates. Pausing stops new
+// work starting (queued NZBs stay queued, parked torrents stay parked,
+// new adds park themselves) while in-flight jobs finish into the done
+// pile — letting importers drain it without the queue refilling.
+// kind: "nzb" | "torrent" | "all"; paused: bool.
+func (a *apiServer) handlePause(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind   string `json:"kind"`
+		Paused bool   `json:"paused"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	a.app.lockConfig()
+	switch req.Kind {
+	case "nzb":
+		a.app.Config.NZBPaused = req.Paused
+	case "torrent":
+		a.app.Config.TorrentPaused = req.Paused
+	case "all":
+		a.app.Config.NZBPaused = req.Paused
+		a.app.Config.TorrentPaused = req.Paused
+	default:
+		a.app.unlockConfig()
+		writeErr(w, http.StatusBadRequest, "kind must be nzb|torrent|all")
+		return
+	}
+	a.app.unlockConfig()
+	if err := a.app.saveConfig(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// Kick the schedulers so a resume takes effect now, not on the next
+	// 20-30s tick.
+	if !req.Paused && (req.Kind == "nzb" || req.Kind == "all") {
+		go a.app.NZB.promoteQueued()
+	}
+	if !req.Paused && (req.Kind == "torrent" || req.Kind == "all") {
+		go a.app.Torrent.enforceQueue()
+	}
+	writeJSONResp(w, map[string]any{"ok": true})
+}
+
 // ---------- static ----------
 
 func (a *apiServer) handleStatic(w http.ResponseWriter, r *http.Request) {

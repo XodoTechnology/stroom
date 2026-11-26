@@ -81,6 +81,11 @@ type Config struct {
 	// Stalled actives are parked and rotated back in after a cooldown.
 	// 0 = default (10), negative = disable the queue.
 	TorrentMaxActive int `json:"torrentMaxActive,omitempty"`
+	// Global pause gates — stop new work starting while in-flight jobs
+	// finish into the done pile (lets importers drain it). Persisted so
+	// a pause survives restart.
+	NZBPaused     bool `json:"nzbPaused,omitempty"`
+	TorrentPaused bool `json:"torrentPaused,omitempty"`
 	// SeedRatioLimit pauses seeding torrents at this share ratio (0 = seed forever).
 	SeedRatioLimit float64 `json:"seedRatio,omitempty"`
 	// SeedTimeMin pauses seeding after this many minutes (0 = no limit).

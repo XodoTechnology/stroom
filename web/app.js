@@ -101,6 +101,12 @@ function fmtAgo(iso) {
 function render() {
   const d = state.data; if (!d) return;
   $("#dlSpeed").textContent = fmtSpeed(d.global.downloadSpeed);
+  const cfg = d.config || {};
+  const bn = $("#btnPauseNZB"), bt = $("#btnPauseTorrent");
+  bn.classList.toggle("paused-on", !!cfg.nzbPaused);
+  bt.classList.toggle("paused-on", !!cfg.torrentPaused);
+  bn.textContent = (cfg.nzbPaused ? "▶" : "⏸") + " NZB";
+  bt.textContent = (cfg.torrentPaused ? "▶" : "⏸") + " TOR";
   $("#ulSpeed").textContent = fmtSpeed(d.global.uploadSpeed);
   $("#peerCount").textContent = (d.global.peers || 0) + " peers · " + (d.global.torrents || 0) + " torrents · " + (d.global.nzbJobs || 0) + " nzb";
   renderTorrents(d.torrents || []);
@@ -344,6 +350,16 @@ function wireEvents() {
     document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
     $("#view-" + state.view).classList.add("active");
   }));
+
+  // global pause gates — stop new work starting; in-flight finishes
+  $("#btnPauseNZB").onclick = async () => {
+    const on = !!(state.data?.config?.nzbPaused);
+    try { await postJSON("/api/pause", { kind: "nzb", paused: !on }); } catch (e) { toast(e.message); }
+  };
+  $("#btnPauseTorrent").onclick = async () => {
+    const on = !!(state.data?.config?.torrentPaused);
+    try { await postJSON("/api/pause", { kind: "torrent", paused: !on }); } catch (e) { toast(e.message); }
+  };
 
   // pause/resume all
   $("#btnPauseAll").onclick = () => bulk("pause");

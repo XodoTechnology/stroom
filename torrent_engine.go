@@ -485,6 +485,14 @@ func (e *TorrentEngine) AddTorrent(in AddInput) (string, error) {
 		e.states[ih] = st
 	}
 	e.mu.Unlock()
+	// Global pause: adds park themselves as queue-managed entries so they
+	// promote automatically when the pause lifts.
+	if e.app.configSnapshot().TorrentPaused && !st.Paused {
+		st.Paused = true
+		st.AutoPaused = true
+		t.DisallowDataDownload()
+		t.DisallowDataUpload()
+	}
 
 	go e.onTorrentReady(t, st)
 	e.persistSoon()
@@ -757,7 +765,8 @@ func (e *TorrentEngine) queueLoop() {
 }
 
 func (e *TorrentEngine) enforceQueue() {
-	max := e.app.configSnapshot().TorrentMaxActive
+	cfg := e.app.configSnapshot()
+	max := cfg.TorrentMaxActive
 	if max == 0 {
 		max = 10
 	}
@@ -862,8 +871,9 @@ func (e *TorrentEngine) enforceQueue() {
 	}
 
 	// Under the cap: promote queue-parked entries, oldest first. Stall-
-	// parked entries wait out their cooldown first.
-	if slots := max - len(active); slots > 0 {
+	// parked entries wait out their cooldown first. A global pause stops
+	// promotion entirely — parked entries wait it out.
+	if slots := max - len(active); slots > 0 && !cfg.TorrentPaused {
 		e.mu.Lock()
 		var next []*torrentStateEntry
 		for _, ih := range e.order {

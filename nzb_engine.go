@@ -253,6 +253,10 @@ func (e *NZBEngine) Load() error {
 	if err := readJSON(e.statePath(), &sf); err != nil {
 		return err
 	}
+	// Bound restore scans: one goroutine per job on a slow disk means
+	// thousands of threads blocked in syscalls — checkmcount panics
+	// past ~10k. A handful of concurrent rebuilds is plenty.
+	scanSem := make(chan struct{}, 8)
 	for i := range sf.Jobs {
 		p := sf.Jobs[i]
 		j := &NZBJob{
@@ -280,6 +284,8 @@ func (e *NZBEngine) Load() error {
 		// Rebuild done-state from parts on disk (source of truth), then
 		// auto-resume incomplete jobs.
 		go func(job *NZBJob) {
+			scanSem <- struct{}{}
+			defer func() { <-scanSem }()
 			e.rebuildDoneFromDisk(job)
 			job.mu.Lock()
 			resume := job.Status == "downloading" || job.Status == "queued"

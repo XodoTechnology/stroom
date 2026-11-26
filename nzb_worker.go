@@ -50,7 +50,11 @@ func (e *NZBEngine) runningCount() int {
 // spawns up to 64 workers; unbounded adds on a slow disk spawn thousands
 // of write-blocked threads).
 func (e *NZBEngine) maybeStart(j *NZBJob) {
-	max := e.app.configSnapshot().NZBMaxActive
+	cfg := e.app.configSnapshot()
+	if cfg.NZBPaused {
+		return // global pause — job stays queued until resumed
+	}
+	max := cfg.NZBMaxActive
 	if max == 0 {
 		max = 6
 	}
@@ -85,7 +89,11 @@ func (e *NZBEngine) promoteLoop() {
 
 // promoteQueued fills freed worker slots with the oldest queued jobs.
 func (e *NZBEngine) promoteQueued() {
-	max := e.app.configSnapshot().NZBMaxActive
+	cfg := e.app.configSnapshot()
+	if cfg.NZBPaused {
+		return
+	}
+	max := cfg.NZBMaxActive
 	if max < 0 {
 		return
 	}

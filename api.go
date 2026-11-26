@@ -134,6 +134,7 @@ func (a *apiServer) routes() {
 	m.HandleFunc("GET /api/state", a.handleState)
 	m.HandleFunc("GET /api/events", a.handleEvents)
 	m.HandleFunc("POST /api/add", a.handleAdd)
+	m.HandleFunc("POST /api/pause", a.handlePause)
 	m.HandleFunc("POST /api/jobs/{kind}/{id}/{action}", a.handleJobAction)
 	m.HandleFunc("GET /api/jobs/{kind}/{id}/files", a.handleJobFiles)
 	m.HandleFunc("POST /api/jobs/{kind}/{id}/files/prio", a.handleFilePrio)
@@ -202,6 +203,8 @@ type publicConfig struct {
 	HasToken           bool    `json:"hasToken"`
 	DisableWebUI       bool    `json:"disableWebUI"`
 	WatchDir           string  `json:"watchDir,omitempty"`
+	NZBPaused          bool    `json:"nzbPaused,omitempty"`
+	TorrentPaused      bool    `json:"torrentPaused,omitempty"`
 }
 
 func (a *apiServer) pubConfig() publicConfig {
@@ -218,6 +221,8 @@ func (a *apiServer) pubConfig() publicConfig {
 		HasToken:           c.UIToken != "",
 		DisableWebUI:       c.DisableWebUI,
 		WatchDir:           c.WatchDir,
+		NZBPaused:          c.NZBPaused,
+		TorrentPaused:      c.TorrentPaused,
 	}
 }
 
