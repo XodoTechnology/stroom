@@ -20,7 +20,7 @@ const (
 	nzbDefaultWorkers = 12
 	// nzbAbortMinSample is the minimum attempted segments before the
 	// missing-articles cutoff is evaluated (avoids early-fluke kills).
-	nzbAbortMinSample = 200
+	nzbAbortMinSample = 64
 )
 
 // segTask is one article download unit.
