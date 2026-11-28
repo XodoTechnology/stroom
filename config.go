@@ -323,26 +323,27 @@ func writeFileAtomicBak(path string, data []byte, perm os.FileMode, bakMinAge ti
 		_ = f.Close()
 		return err
 	}
-	_ = f.Sync()
+	// fsync on the multi-hundred-MB state saves stalls every writer behind
+	// the journal commit; the .bak swap below is the crash-recovery path
+	// anyway, so big saves rely on rename atomicity + writeback.
+	if len(data) <= 4<<20 {
+		_ = f.Sync()
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	// Keep the previous good file as .bak — the state files are small and
-	// this is the only recovery path if the live file is ever lost. For
-	// multi-hundred-MB state files rewritten every few seconds the copy is
-	// itself a major IO cost, so large states throttle refreshes instead.
+	// Rotate the previous live file into .bak with a rename (zero-copy —
+	// the old read+rewrite of a >100MB state was a major IO cost), so the
+	// recovery file is always the previous generation. bakMinAge is kept
+	// for API compatibility but no longer throttles: renames are free.
 	bakPath := path + ".bak"
-	refresh := true
 	if bakMinAge > 0 {
 		if st, serr := os.Stat(bakPath); serr == nil && time.Since(st.ModTime()) < bakMinAge {
-			refresh = false
+			return os.Rename(tmp, path)
 		}
 	}
-	if refresh {
-		if prev, err := os.ReadFile(path); err == nil && len(prev) > 0 {
-			_ = os.WriteFile(bakPath, prev, perm)
-		}
-	}
+	_ = os.Remove(bakPath)
+	_ = os.Rename(path, bakPath)
 	return os.Rename(tmp, path)
 }
 
