@@ -245,7 +245,7 @@ func (e *NZBEngine) Save() error {
 		})
 		j.mu.Unlock()
 	}
-	return writeJSON(e.statePath(), out)
+	return writeStateJSON(e.statePath(), out)
 }
 
 func (e *NZBEngine) Load() error {
@@ -681,10 +681,10 @@ func (e *NZBEngine) persistSoon() {
 	e.persistMu.Lock()
 	defer e.persistMu.Unlock()
 	if e.persistT != nil {
-		e.persistT.Reset(2 * time.Second)
+		e.persistT.Reset(10 * time.Second)
 		return
 	}
-	e.persistT = time.AfterFunc(2*time.Second, func() { _ = e.Save() })
+	e.persistT = time.AfterFunc(10*time.Second, func() { _ = e.Save() })
 }
 
 // ---------- server helpers ----------

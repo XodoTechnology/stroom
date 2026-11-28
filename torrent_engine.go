@@ -234,7 +234,7 @@ func (e *TorrentEngine) Save() error {
 		}
 	}
 	e.mu.Unlock()
-	return writeJSON(e.statePath(), ts)
+	return writeStateJSON(e.statePath(), ts)
 }
 
 func (e *TorrentEngine) Load() error {

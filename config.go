@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"golang.org/x/time/rate"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -304,6 +307,10 @@ func fileExists(p string) bool {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicBak(path, data, perm, 0)
+}
+
+func writeFileAtomicBak(path string, data []byte, perm os.FileMode, bakMinAge time.Duration) error {
 	// Unique tmp name — two concurrent writers sharing one .tmp interleave
 	// their writes and rename garbage into place (this corrupted the 245MB
 	// nzb-state). Unique names make every rename a complete, coherent file.
@@ -321,11 +328,38 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	// Keep the previous good file as .bak — the state files are small and
-	// this is the only recovery path if the live file is ever lost.
-	if prev, err := os.ReadFile(path); err == nil && len(prev) > 0 {
-		_ = os.WriteFile(path+".bak", prev, perm)
+	// this is the only recovery path if the live file is ever lost. For
+	// multi-hundred-MB state files rewritten every few seconds the copy is
+	// itself a major IO cost, so large states throttle refreshes instead.
+	bakPath := path + ".bak"
+	refresh := true
+	if bakMinAge > 0 {
+		if st, serr := os.Stat(bakPath); serr == nil && time.Since(st.ModTime()) < bakMinAge {
+			refresh = false
+		}
+	}
+	if refresh {
+		if prev, err := os.ReadFile(path); err == nil && len(prev) > 0 {
+			_ = os.WriteFile(bakPath, prev, perm)
+		}
 	}
 	return os.Rename(tmp, path)
+}
+
+// maybeGunzip transparently decompresses gzip'd state payloads.
+func maybeGunzip(b []byte) []byte {
+	if len(b) < 2 || b[0] != 0x1f || b[1] != 0x8b {
+		return b
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return b
+	}
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		return b
+	}
+	return out
 }
 
 func readJSON(path string, v any) error {
@@ -336,11 +370,13 @@ func readJSON(path string, v any) error {
 		}
 		return err
 	}
+	b = maybeGunzip(b)
 	if err := json.Unmarshal(b, v); err != nil {
 		// Main file unreadable — try the .bak kept by writeFileAtomic before
 		// giving up. A killed mid-write restart should recover the queue,
 		// not drop it.
 		if bb, berr := os.ReadFile(path + ".bak"); berr == nil {
+			bb = maybeGunzip(bb)
 			if uerr := json.Unmarshal(bb, v); uerr == nil {
 				slog.Warn("state file corrupt — recovered from .bak",
 					"path", path, "err", err)
@@ -364,6 +400,26 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return writeFileAtomic(path, b, 0o600)
+}
+
+// writeStateJSON persists engine state files: compact JSON, gzip above a
+// size threshold, and throttled .bak refreshes. Segment maps make these
+// files huge — at 645MB indented, each save plus .bak copy was ~1.9GB of
+// IO and the single largest writer on the box.
+func writeStateJSON(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(b) > 256*1024 {
+		var buf bytes.Buffer
+		if zw, zerr := gzip.NewWriterLevel(&buf, gzip.BestSpeed); zerr == nil {
+			if _, werr := zw.Write(b); werr == nil && zw.Close() == nil {
+				b = buf.Bytes()
+			}
+		}
+	}
+	return writeFileAtomicBak(path, b, 0o600, 60*time.Second)
 }
 
 // idGen produces short unique job ids.
