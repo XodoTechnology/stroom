@@ -298,35 +298,44 @@ func (e *NZBEngine) doSegment(ctx context.Context, j *NZBJob, rt *nzbRuntime, po
 		if len(data) == 0 {
 			continue
 		}
-		// Write part file.
-		pp := e.partPath(j, t.fileIdx, t.segPos)
-		if err := os.MkdirAll(filepath.Dir(pp), 0o755); err != nil {
-			continue
-		}
-		if err := os.WriteFile(pp, data, 0o644); err != nil {
-			continue
-		}
-		// Commit.
+		// Commit bookkeeping, then hand the payload to the stream.
 		j.mu.Lock()
 		f.SegDone++
 		f.DoneBytes += int64(len(data))
 		j.DoneBytes += int64(len(data))
 		j.doneSet[f.Name][t.seg.Number] = true
+		asm := f.asmLock()
 		j.mu.Unlock()
 
-		// File complete? → assemble.
-		j.mu.Lock()
-		complete := f.SegDone >= f.Segments && !f.Complete && !f.assembling
-		if complete {
-			f.assembling = true
+		asm.Lock()
+		completed, cerr := e.streamCommit(j, t.fileIdx, t.segPos, data)
+		asm.Unlock()
+		if cerr != nil {
+			j.mu.Lock()
+			j.Error = fmt.Sprintf("stream %s: %v", f.Name, cerr)
+			j.mu.Unlock()
+			rt.cancel()
+			return
 		}
-		j.mu.Unlock()
-		if complete {
-			rt.asmWg.Add(1)
-			go func() {
-				defer rt.asmWg.Done()
-				e.assembleFile(j, t.fileIdx)
-			}()
+		if completed {
+			// File finished — job done when every file is.
+			j.mu.Lock()
+			allDone := true
+			for _, fj := range j.Files {
+				if !fj.Complete {
+					allDone = false
+					break
+				}
+			}
+			if allDone {
+				j.Status = "done"
+				j.FinishedAt = time.Now()
+				if rt := e.runtimes[j.ID]; rt != nil {
+					rt.cancel()
+				}
+			}
+			j.mu.Unlock()
+			e.persistSoon()
 		}
 		return
 	}
@@ -440,104 +449,136 @@ func (e *NZBEngine) partPath(j *NZBJob, fileIdx, segPos int) string {
 	return filepath.Join(e.partsDir(j, fileIdx), fmt.Sprintf("seg-%06d", segPos))
 }
 
-// assembleFile concatenates a completed file's parts into the final name.
-func (e *NZBEngine) assembleFile(j *NZBJob, fileIdx int) {
-	defer func() {
-		j.mu.Lock()
-		j.Files[fileIdx].assembling = false
-		j.mu.Unlock()
-		e.persistSoon()
-	}()
+// streamPath is the file's in-progress assembled output.
+func (e *NZBEngine) streamPath(j *NZBJob, fileIdx int) string {
+	return filepath.Join(j.Dir, j.Files[fileIdx].Name+".assembling")
+}
 
+// streamWrite appends data to the file's .assembling stream, opening it
+// lazily. Caller must hold f.asmMu.
+func (e *NZBEngine) streamWrite(j *NZBJob, fileIdx int, data []byte) error {
 	f := j.Files[fileIdx]
-	outPath := filepath.Join(j.Dir, f.Name)
-	tmpPath := outPath + ".assembling"
-	partsDir := e.partsDir(j, fileIdx)
+	if f.asmW == nil {
+		w, err := os.OpenFile(e.streamPath(j, fileIdx), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		f.asmW = w
+	}
+	_, err := f.asmW.Write(data)
+	return err
+}
 
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		j.mu.Lock()
-		j.Error = fmt.Sprintf("assemble %s: %v", f.Name, err)
-		j.mu.Unlock()
-		return
+// freeBuf drops a file's RAM buffer and returns its bytes to the global
+// budget. Caller must hold f.asmMu.
+func (e *NZBEngine) freeBuf(j *NZBJob, fileIdx int) {
+	f := j.Files[fileIdx]
+	for pos, b := range f.buf {
+		n := int64(len(b))
+		delete(f.buf, pos)
+		f.bufBytes -= n
+		e.asmBufUsed.Add(-n)
 	}
-	fail := func(err error) {
-		out.Close()
-		os.Remove(tmpPath)
-		j.mu.Lock()
-		j.Error = fmt.Sprintf("assemble %s: %v", f.Name, err)
-		j.mu.Unlock()
-	}
-	missing := false
-	for pos := range f.SegList {
-		pp := filepath.Join(partsDir, fmt.Sprintf("seg-%06d", pos))
-		pf, rerr := os.Open(pp)
-		if rerr != nil {
-			missing = true
+}
+
+// streamDrain appends contiguous data — RAM buffer first, then spilled
+// part files — while the cursor can advance. Caller must hold f.asmMu.
+func (e *NZBEngine) streamDrain(j *NZBJob, fileIdx int) error {
+	f := j.Files[fileIdx]
+	for f.AsmPos < len(f.SegList) {
+		pos := f.AsmPos
+		if b, ok := f.buf[pos]; ok {
+			if err := e.streamWrite(j, fileIdx, b); err != nil {
+				return err
+			}
+			n := int64(len(b))
+			delete(f.buf, pos)
+			f.bufBytes -= n
+			e.asmBufUsed.Add(-n)
+			f.AsmBytes += n
+			f.AsmPos++
+			continue
+		}
+		pp := e.partPath(j, fileIdx, pos)
+		d, err := os.ReadFile(pp)
+		if err != nil {
 			break
 		}
-		_, werr := io.Copy(out, pf)
-		pf.Close()
-		if werr != nil {
-			fail(werr)
-			return
+		if err := e.streamWrite(j, fileIdx, d); err != nil {
+			return err
 		}
+		_ = os.Remove(pp)
+		f.AsmBytes += int64(len(d))
+		f.AsmPos++
 	}
-	out.Close()
-	if missing {
-		os.Remove(tmpPath)
-		// A part vanished (e.g. manual cleanup). Unmark it so a resume retries.
-		var gone []int
-		for pos, seg := range f.SegList {
-			pp := filepath.Join(partsDir, fmt.Sprintf("seg-%06d", pos))
-			if _, serr := os.Stat(pp); serr != nil {
-				gone = append(gone, seg.Number)
-			}
-		}
-		j.mu.Lock()
-		for _, num := range gone {
-			if j.doneSet[f.Name][num] {
-				delete(j.doneSet[f.Name], num)
-				if f.SegDone > 0 {
-					f.SegDone--
-				}
-			}
-		}
-		j.mu.Unlock()
-		return
-	}
-	if err := os.Rename(tmpPath, outPath); err != nil {
-		os.Remove(tmpPath)
-		j.mu.Lock()
-		j.Error = fmt.Sprintf("assemble %s: %v", f.Name, err)
-		j.mu.Unlock()
-		return
-	}
-	// Remove parts dir.
-	_ = os.RemoveAll(partsDir)
+	return nil
+}
 
+// streamCommit hands one decoded segment to the file's output stream.
+// In-order data appends directly; stragglers buffer in RAM or spill to a
+// part file, then any newly-contiguous run drains. This removes the old
+// read-every-part-again assembly pass — each byte is written once.
+// Caller must hold f.asmMu. Returns true when the file completed.
+func (e *NZBEngine) streamCommit(j *NZBJob, fileIdx, segPos int, data []byte) (bool, error) {
+	f := j.Files[fileIdx]
+	if f.Complete || segPos < f.AsmPos {
+		return false, nil
+	}
+	if segPos == f.AsmPos {
+		if err := e.streamWrite(j, fileIdx, data); err != nil {
+			return false, err
+		}
+		f.AsmBytes += int64(len(data))
+		f.AsmPos++
+	} else {
+		n := int64(len(data))
+		if f.bufBytes+n <= asmBufMaxFile && e.asmBufUsed.Load()+n <= asmBufMaxTotal {
+			if f.buf == nil {
+				f.buf = map[int][]byte{}
+			}
+			f.buf[segPos] = data
+			f.bufBytes += n
+			e.asmBufUsed.Add(n)
+		} else {
+			pp := e.partPath(j, fileIdx, segPos)
+			if err := os.MkdirAll(filepath.Dir(pp), 0o755); err != nil {
+				return false, err
+			}
+			if err := os.WriteFile(pp, data, 0o644); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := e.streamDrain(j, fileIdx); err != nil {
+		return false, err
+	}
+	if len(f.SegList) > 0 && f.AsmPos >= len(f.SegList) {
+		if err := e.finishStream(j, fileIdx); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// finishStream closes the stream and moves it to the final filename.
+// Caller must hold f.asmMu.
+func (e *NZBEngine) finishStream(j *NZBJob, fileIdx int) error {
+	f := j.Files[fileIdx]
+	if f.asmW != nil {
+		_ = f.asmW.Close()
+		f.asmW = nil
+	}
+	outPath := filepath.Join(j.Dir, f.Name)
+	if err := os.Rename(e.streamPath(j, fileIdx), outPath); err != nil {
+		return err
+	}
+	e.freeBuf(j, fileIdx)
+	_ = os.RemoveAll(e.partsDir(j, fileIdx))
 	j.mu.Lock()
 	f.Complete = true
 	j.mu.Unlock()
-
-	// Job complete?
-	j.mu.Lock()
-	allDone := true
-	for _, fj := range j.Files {
-		if !fj.Complete {
-			allDone = false
-			break
-		}
-	}
-	if allDone {
-		j.Status = "done"
-		j.FinishedAt = time.Now()
-		if rt := e.runtimes[j.ID]; rt != nil {
-			rt.cancel()
-		}
-	}
-	j.mu.Unlock()
-	e.persistSoon()
+	return nil
 }
 
 // rebuildDoneFromDisk reconstructs doneSet/SegDone/DoneBytes from .parts files.
@@ -548,17 +589,22 @@ func (e *NZBEngine) rebuildDoneFromDisk(j *NZBJob) {
 	// minutes and stalled every snapshot/pause behind it.
 	j.mu.Lock()
 	type scanTarget struct {
-		fi   int
-		name string
-		dir  string
-		segs []NZBSegment
+		fi         int
+		name       string
+		dir        string
+		segs       []NZBSegment
+		asmPos     int
+		asmBytes   int64
+		streamPath string
 	}
 	var targets []scanTarget
 	for fi, f := range j.Files {
 		if f.Complete {
 			continue
 		}
-		targets = append(targets, scanTarget{fi: fi, name: f.Name, dir: e.partsDir(j, fi), segs: f.SegList})
+		targets = append(targets, scanTarget{fi: fi, name: f.Name, dir: e.partsDir(j, fi),
+			segs: f.SegList, asmPos: f.AsmPos, asmBytes: f.AsmBytes,
+			streamPath: e.streamPath(j, fi)})
 	}
 	j.mu.Unlock()
 
@@ -566,50 +612,98 @@ func (e *NZBEngine) rebuildDoneFromDisk(j *NZBJob) {
 		fi        int
 		done      map[int]bool
 		doneBytes int64
+		streamBad bool
 	}
 	var results []scanResult
 	for _, t := range targets {
-		entries, err := os.ReadDir(t.dir)
-		if err != nil {
-			continue
-		}
 		done := map[int]bool{}
 		var doneBytes int64
-		for _, en := range entries {
-			var pos int
-			if _, err := fmt.Sscanf(en.Name(), "seg-%d", &pos); err != nil {
-				continue
+		streamBad := false
+		if t.asmPos == 0 {
+			// A stream file without a cursor is stale — the legacy
+			// assembler may have been killed mid-write. Remove it or the
+			// stream would append onto garbage.
+			if _, serr := os.Stat(t.streamPath); serr == nil {
+				streamBad = true
 			}
-			if pos < 0 || pos >= len(t.segs) {
-				continue
-			}
-			seg := t.segs[pos]
-			info, serr := en.Info()
-			if serr != nil {
-				continue
-			}
-			done[seg.Number] = true
-			doneBytes += info.Size()
 		}
-		results = append(results, scanResult{fi: t.fi, done: done, doneBytes: doneBytes})
+		if t.asmPos > 0 {
+			// Streamed prefix counts as done only if the stream file
+			// validates; otherwise the file resets to part-state and its
+			// segments are simply re-fetched.
+			if st, serr := os.Stat(t.streamPath); serr == nil && st.Size() == t.asmBytes {
+				for pos := 0; pos < t.asmPos && pos < len(t.segs); pos++ {
+					done[t.segs[pos].Number] = true
+				}
+				doneBytes += t.asmBytes
+			} else {
+				streamBad = true
+			}
+		}
+		if entries, err := os.ReadDir(t.dir); err == nil {
+			for _, en := range entries {
+				var pos int
+				if _, err := fmt.Sscanf(en.Name(), "seg-%d", &pos); err != nil {
+					continue
+				}
+				if pos < 0 || pos >= len(t.segs) {
+					continue
+				}
+				seg := t.segs[pos]
+				info, serr := en.Info()
+				if serr != nil {
+					continue
+				}
+				done[seg.Number] = true
+				doneBytes += info.Size()
+			}
+		}
+		results = append(results, scanResult{fi: t.fi, done: done, doneBytes: doneBytes, streamBad: streamBad})
 	}
 
+	var full []int
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	for _, r := range results {
 		f := j.Files[r.fi]
 		if f.Complete {
 			continue // finished while we were scanning — leave its state
 		}
+		if r.streamBad {
+			// Stream file missing/corrupt — drop the cursor; the file's
+			// parts (if any) remain and its segments re-download.
+			f.AsmPos = 0
+			f.AsmBytes = 0
+			_ = os.Remove(e.streamPath(j, r.fi))
+		}
 		j.doneSet[f.Name] = r.done
 		f.SegDone = len(r.done)
 		f.DoneBytes = r.doneBytes
+		if !r.streamBad && len(r.done) == len(f.SegList) {
+			full = append(full, r.fi)
+		}
 	}
 	var total int64
 	for _, f := range j.Files {
 		total += f.DoneBytes
 	}
 	j.DoneBytes = total
+	j.mu.Unlock()
+
+	// Files that were already fully downloaded produce no worker tasks —
+	// drain/finish their streams here or they'd stall until finalize.
+	for _, fi := range full {
+		f := j.Files[fi]
+		j.mu.Lock()
+		asm := f.asmLock()
+		j.mu.Unlock()
+		asm.Lock()
+		if !f.Complete {
+			if err := e.streamDrain(j, fi); err == nil && f.AsmPos >= len(f.SegList) {
+				_ = e.finishStream(j, fi)
+			}
+		}
+		asm.Unlock()
+	}
 }
 
 // finalizeJob runs after feeder+workers exit; sets terminal status.
@@ -818,12 +912,39 @@ func reconcileComplete(j *NZBJob) {
 func (e *NZBEngine) assembleGapped(j *NZBJob, fileIdx int) error {
 	f := j.Files[fileIdx]
 
-	// Learn encoded→decoded ratio from present parts (uniform per post).
+	// Close the stream and flush RAM-buffered segments to parts so the
+	// disk layout is uniform for the rest of the pass.
+	j.mu.Lock()
+	asm := f.asmLock()
+	j.mu.Unlock()
+	asm.Lock()
+	if f.asmW != nil {
+		_ = f.asmW.Close()
+		f.asmW = nil
+	}
+	for pos, b := range f.buf {
+		pp := e.partPath(j, fileIdx, pos)
+		if os.MkdirAll(filepath.Dir(pp), 0o755) == nil {
+			_ = os.WriteFile(pp, b, 0o644)
+		}
+		delete(f.buf, pos)
+		f.bufBytes -= int64(len(b))
+		e.asmBufUsed.Add(-int64(len(b)))
+	}
+	asm.Unlock()
+
+	// The stream holds positions < AsmPos contiguously — continue it and
+	// zero-fill gaps from there on.
 	var encSum, decSum int64
-	for pos := range f.SegList {
+	decSum += f.AsmBytes
+	for pos, seg := range f.SegList {
+		if pos < f.AsmPos {
+			encSum += seg.Bytes
+			continue
+		}
 		if st, err := os.Stat(e.partPath(j, fileIdx, pos)); err == nil {
 			decSum += st.Size()
-			encSum += f.SegList[pos].Bytes
+			encSum += seg.Bytes
 		}
 	}
 	gapFor := func(seg NZBSegment, pos int, written int64) int64 {
@@ -841,18 +962,27 @@ func (e *NZBEngine) assembleGapped(j *NZBJob, fileIdx int) error {
 		return 0
 	}
 
-	tmpPath := filepath.Join(j.Dir, f.Name+".assembling")
-	out, err := os.Create(tmpPath)
+	tmpPath := e.streamPath(j, fileIdx)
+	start := f.AsmPos
+	out, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return err
+		// No stream file (e.g. reset on resume) — assemble from parts.
+		start = 0
+		out, err = os.Create(tmpPath)
+		if err != nil {
+			return err
+		}
 	}
 	var written int64
+	if st, serr := out.Stat(); serr == nil && start > 0 {
+		written = st.Size()
+	}
 	zeros := make([]byte, 1<<20)
 	fail := func(e2 error) error { out.Close(); return e2 }
-	for pos, seg := range f.SegList {
+	for pos := start; pos < len(f.SegList); pos++ {
+		seg := f.SegList[pos]
 		pp := e.partPath(j, fileIdx, pos)
-		pf, rerr := os.Open(pp)
-		if rerr == nil {
+		if pf, rerr := os.Open(pp); rerr == nil {
 			n, werr := io.Copy(out, pf)
 			pf.Close()
 			if werr != nil {

@@ -69,8 +69,25 @@ type NZBFileState struct {
 	Complete   bool         `json:"complete"`
 	Encoding   string       `json:"encoding,omitempty"`
 	SegList    []NZBSegment `json:"segs,omitempty"` // full segment list (needed after restart)
+	// AsmPos/AsmBytes track the streaming assembly: decoded bytes for
+	// SegList[:AsmPos] are already appended to <name>.assembling on disk,
+	// AsmBytes long. Persisted so a restart can validate the stream and
+	// resume appending instead of re-assembling from part files.
+	AsmPos   int   `json:"asmPos,omitempty"`
+	AsmBytes int64 `json:"asmBytes,omitempty"`
 
-	assembling bool `json:"-"` // runtime: assembly in progress
+	asmMu    *sync.Mutex     // serializes stream appends/drains for this file
+	asmW     *os.File        // open .assembling stream (lazy)
+	buf      map[int][]byte  // out-of-order decoded segments pending the cursor
+	bufBytes int64           // bytes held in buf
+}
+
+// asmLock lazily provides the file's stream mutex. Caller holds j.mu.
+func (f *NZBFileState) asmLock() *sync.Mutex {
+	if f.asmMu == nil {
+		f.asmMu = &sync.Mutex{}
+	}
+	return f.asmMu
 }
 
 // NZBJob is the API representation of one NZB download.
@@ -105,6 +122,14 @@ type NZBJob struct {
 	mu        *sync.Mutex // guards Files fields, counters, doneSet, failedSet
 }
 
+// asmBuf* bound decoded segments buffered in RAM while waiting for the
+// stream cursor — out-of-order completions resolve quickly so a modest
+// budget absorbs nearly all of them without touching disk.
+const (
+	asmBufMaxTotal = 384 << 20
+	asmBufMaxFile  = 64 << 20
+)
+
 // NZBEngine manages NZB downloads over NNTP.
 type NZBEngine struct {
 	app       *App
@@ -113,6 +138,7 @@ type NZBEngine struct {
 	order     []string
 	pools     map[string]*nntpPool
 	ids       idGen
+	asmBufUsed atomic.Int64 // decoded bytes buffered across all jobs
 	persistMu sync.Mutex
 	saveMu    sync.Mutex
 	persistT  *time.Timer
@@ -501,6 +527,18 @@ func (e *NZBEngine) Remove(id string, deleteFiles bool) error {
 	delete(e.jobs, id)
 	delete(e.runtimes, id)
 	e.mu.Unlock()
+	for i := range j.Files {
+		j.mu.Lock()
+		asm := j.Files[i].asmLock()
+		j.mu.Unlock()
+		asm.Lock()
+		e.freeBuf(j, i)
+		if j.Files[i].asmW != nil {
+			_ = j.Files[i].asmW.Close()
+			j.Files[i].asmW = nil
+		}
+		asm.Unlock()
+	}
 	e.rebuildOrder()
 	if deleteFiles && j.Dir != "" {
 		_ = os.RemoveAll(j.Dir)
@@ -681,10 +719,10 @@ func (e *NZBEngine) persistSoon() {
 	e.persistMu.Lock()
 	defer e.persistMu.Unlock()
 	if e.persistT != nil {
-		e.persistT.Reset(10 * time.Second)
+		e.persistT.Reset(60 * time.Second)
 		return
 	}
-	e.persistT = time.AfterFunc(10*time.Second, func() { _ = e.Save() })
+	e.persistT = time.AfterFunc(60*time.Second, func() { _ = e.Save() })
 }
 
 // ---------- server helpers ----------

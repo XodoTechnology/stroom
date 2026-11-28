@@ -419,7 +419,7 @@ func writeStateJSON(path string, v any) error {
 			}
 		}
 	}
-	return writeFileAtomicBak(path, b, 0o600, 60*time.Second)
+	return writeFileAtomicBak(path, b, 0o600, 300*time.Second)
 }
 
 // idGen produces short unique job ids.
