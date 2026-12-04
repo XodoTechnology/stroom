@@ -750,10 +750,10 @@ func (e *NZBEngine) finalizeJob(j *NZBJob, rt *nzbRuntime) {
 		// Killed by missing-articles cutoff — the post is dead; repairing
 		// tens of thousands of gaps via par2 is hopeless and slow.
 		j.Status = "error"
-	case !incomplete && hasPar && par2Ok:
-		verify = true // verify integrity; repairs only if needed
-		j.Status = "verifying"
 	case !incomplete:
+		// Every segment passed its yEnc CRC on download and assembly is
+		// deterministic — a complete job is provably intact, so skip the
+		// par2 verify pass entirely (it re-reads every byte for nothing).
 		j.Status = "done"
 		j.FinishedAt = time.Now()
 		needUnpack = true

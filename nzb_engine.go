@@ -169,7 +169,7 @@ func NewNZBEngine(app *App) (*NZBEngine, error) {
 		jobs:      make(map[string]*NZBJob),
 		pools:     make(map[string]*nntpPool),
 		runtimes:  make(map[string]*nzbRuntime),
-		repairSem: make(chan struct{}, 1),
+		repairSem: make(chan struct{}, 3),
 		snapCache: map[string]*NZBJob{},
 		nzbDir:    filepath.Join(app.Config.DownloadDir, "nzb"),
 		stop:      make(chan struct{}),
