@@ -837,10 +837,20 @@ func (e *NZBEngine) repairWithPar(j *NZBJob) {
 		return
 	}
 	j.mu.Unlock()
-	// One repair at a time — concurrent assembleGapped/par2 on the same
-	// spindle multiplies seek time and stalls the whole downloader.
+	// Bound concurrent assembleGapped/par2 — each repair rewrites and
+	// re-reads whole payloads, so unbounded parallelism just thrashes
+	// the spindle.
 	e.repairSem <- struct{}{}
 	defer func() { <-e.repairSem }()
+	// The job may have been resumed while parked on the semaphore — its
+	// missing segments are being re-fetched, so repairing now would be
+	// wasted disk IO on data that's about to be replaced anyway.
+	j.mu.Lock()
+	stillVerifying := j.Status == "verifying"
+	j.mu.Unlock()
+	if !stillVerifying {
+		return
+	}
 	// Materialize incomplete files with zero-filled gaps so par2 treats them
 	// as damaged (repairable) rather than fully missing (not repairable
 	// unless recovery data covers the whole file).

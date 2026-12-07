@@ -378,7 +378,10 @@ func (e *NZBEngine) AddNZB(doc *NZBDoc, nzbName, serverID string, category ...st
 	}
 	base := e.nzbDir
 	cat := ""
-	if len(category) > 0 {
+	// An empty/blank category must NOT become a dir — sanitizeName("")
+	// returns "unnamed", which used to send every category-less job into
+	// DownloadDir/unnamed instead of the default nzb dir.
+	if len(category) > 0 && strings.TrimSpace(category[0]) != "" {
 		cat = sanitizeName(category[0])
 	}
 	if cat != "" {

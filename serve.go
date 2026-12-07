@@ -88,6 +88,7 @@ func runServe(args []string) error {
 	if err := ne.Load(); err != nil {
 		return err
 	}
+	app.reconcileOrphanDirs()
 
 	// Web UI disabled → bind an ephemeral loopback port instead of the
 	// configured address, so no discoverable web UI is exposed. The
